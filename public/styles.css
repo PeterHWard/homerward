@@ -1,0 +1,82 @@
+:root {
+  --hw-card-radius: 0.75rem;
+}
+
+.card {
+  border-radius: var(--hw-card-radius);
+}
+
+.bank-card {
+  border: 1px solid #dee2e6;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+.bank-card:hover {
+  box-shadow: 0 0.25rem 0.75rem rgba(0, 0, 0, 0.06);
+}
+
+.bank-card.has-stale {
+  border-color: #f59f00;
+}
+
+.account-row {
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid #f1f3f5;
+  transition: background-color 0.12s ease;
+}
+
+.account-row:last-child {
+  border-bottom: none;
+}
+
+.account-row:hover {
+  background-color: #f8f9fa;
+}
+
+.account-row.is-stale {
+  background-color: #fff9db;
+  border-left: 3px solid #f59f00;
+}
+
+.account-row.is-stale:hover {
+  background-color: #fff3bf;
+}
+
+.account-balance {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 1.05rem;
+}
+
+.summary-value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.txn-table th {
+  white-space: nowrap;
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.txn-table td {
+  vertical-align: middle;
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Server-rendered Bootstrap modal backdrop */
+.hw-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  z-index: 1050;
+}
+
+.hw-modal-dialog-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 1055;
+  overflow-y: auto;
+}
