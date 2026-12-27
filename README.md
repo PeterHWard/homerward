@@ -83,3 +83,35 @@ npm run typecheck   # TypeScript type checking
 npm test            # Run Vitest test suite
 npm run build       # Compile TypeScript to dist/
 ```
+
+# VPS Deployment (`homerward.com`)
+
+Runs behind Caddy (managed in the sibling `../my-infra` repo at `my-infra/caddy/Caddyfile`, proxying `homerward.com` → `127.0.0.1:3001`).
+
+### Directories & Files on VPS
+
+- App directory: `/webapp/homerward/app`
+- Data directory (SQLite DB): `/webapp/homerward/data`
+- App-specific env file: `/webapp/homerward/.env/env.sh`
+
+### Deployment Files
+
+- `deployment/setup-vps.sh` — one-time VPS bootstrap creating `/webapp/homerward/{app,data,.env}` and seeding `/webapp/homerward/.env/env.sh` from `deployment/app.env.example` with a generated `AUTH_COOKIE_SECRET`.
+- `deployment/homerward.service` — `systemd` unit template (`User=srvc`) sourcing `/webapp/homerward/.env/env.sh`.
+- `deployment/deploy-vps.sh` — builds `dist/`, rsyncs runtime artifacts to `/webapp/homerward/app`, runs `npm ci --omit=dev`, installs/restarts `homerward.service`, and optionally deploys the shared Caddyfile (`--install-caddy`).
+
+### Commands
+
+```bash
+# Deploy app (build, sync, install prod deps, restart systemd)
+./deployment/deploy-vps.sh
+
+# Deploy app and also update/reload the shared Caddyfile via ../my-infra
+./deployment/deploy-vps.sh --install-caddy
+```
+
+Provision a user on the VPS after first deploy:
+
+```bash
+sudo -u srvc /bin/bash -lc 'set -a; source /webapp/homerward/.env/env.sh; cd /webapp/homerward/app && node dist/scripts/manage-user.js upsert --email you@example.com --password "ChooseAStrongPassword!" --roles USER,ADMIN'
+```

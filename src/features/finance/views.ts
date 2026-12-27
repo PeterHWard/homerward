@@ -18,6 +18,12 @@ import type {
   TransactionWithRunningBalance,
 } from "./domain.js";
 import type { AccountDetailData } from "./service.js";
+import {
+  renderCategoryDatalist,
+  renderIssuerCard,
+} from "./credit-card-views.js";
+import { renderExpensesVsBalanceCard } from "./expense-views.js";
+import type { WeeklyExpensesVsBalanceSeries } from "./expenses.js";
 
 export const renderFinanceAlert = (
   kind: "success" | "danger" | "warning" | "none",
@@ -119,62 +125,86 @@ const renderBankCard = (card: BankCardGroup, now: Date): string => {
   </div>`;
 };
 
-export const renderSummaryStrip = (summary: DashboardSummary): string => `<div id="finance-summary-strip" class="row g-3 mb-4">
+export const renderSummaryStrip = (summary: DashboardSummary): string => {
+  const totalStale = summary.staleAccounts + summary.staleCreditCards;
+  return `<div id="finance-summary-strip" class="row g-3 mb-4">
   <div class="col-6 col-lg-3">
     <div class="card shadow-sm h-100">
       <div class="card-body">
-        <div class="text-muted small text-uppercase fw-semibold">Total Balance</div>
+        <div class="text-muted small text-uppercase fw-semibold">Bank Balance</div>
         <div class="fs-4 summary-value mt-1${summary.totalBalanceCents < 0 ? " text-danger" : ""}">${escapeHtml(formatCurrencyCents(summary.totalBalanceCents))}</div>
-        <div class="text-muted small">${summary.totalAccounts} ${summary.totalAccounts === 1 ? "account" : "accounts"}</div>
+        <div class="text-muted small">${summary.totalAccounts} ${summary.totalAccounts === 1 ? "account" : "accounts"} (${escapeHtml(formatCurrencyCents(summary.checkingBalanceCents))} chk / ${escapeHtml(formatCurrencyCents(summary.savingsBalanceCents))} sav)</div>
       </div>
     </div>
   </div>
   <div class="col-6 col-lg-3">
     <div class="card shadow-sm h-100">
       <div class="card-body">
-        <div class="text-muted small text-uppercase fw-semibold">Checking</div>
-        <div class="fs-4 summary-value text-primary mt-1">${escapeHtml(formatCurrencyCents(summary.checkingBalanceCents))}</div>
+        <div class="text-muted small text-uppercase fw-semibold">Credit Cards</div>
+        <div class="fs-4 summary-value text-info-emphasis mt-1">${escapeHtml(formatCurrencyCents(summary.totalCreditCardBalanceCents))}</div>
+        <div class="text-muted small">${summary.totalCreditCards} ${summary.totalCreditCards === 1 ? "card" : "cards"}</div>
       </div>
     </div>
   </div>
   <div class="col-6 col-lg-3">
     <div class="card shadow-sm h-100">
       <div class="card-body">
-        <div class="text-muted small text-uppercase fw-semibold">Savings</div>
-        <div class="fs-4 summary-value text-success mt-1">${escapeHtml(formatCurrencyCents(summary.savingsBalanceCents))}</div>
+        <div class="text-muted small text-uppercase fw-semibold">Net Cash (Banks &minus; Cards)</div>
+        <div class="fs-4 summary-value mt-1${summary.totalBalanceCents - summary.totalCreditCardBalanceCents < 0 ? " text-danger" : " text-success"}">${escapeHtml(formatCurrencyCents(summary.totalBalanceCents - summary.totalCreditCardBalanceCents))}</div>
       </div>
     </div>
   </div>
   <div class="col-6 col-lg-3">
-    <div class="card shadow-sm h-100${summary.staleAccounts > 0 ? " border-warning bg-warning-subtle" : ""}">
+    <div class="card shadow-sm h-100${totalStale > 0 ? " border-warning bg-warning-subtle" : ""}">
       <div class="card-body">
         <div class="text-muted small text-uppercase fw-semibold">Stale (&gt;7 Days)</div>
-        <div class="fs-4 summary-value mt-1${summary.staleAccounts > 0 ? " text-warning-emphasis" : " text-muted"}">${summary.staleAccounts}</div>
-        <div class="text-muted small">${summary.staleAccounts > 0 ? "Needs balance/txn update" : "All active accounts fresh"}</div>
+        <div class="fs-4 summary-value mt-1${totalStale > 0 ? " text-warning-emphasis" : " text-muted"}">${totalStale}</div>
+        <div class="text-muted small">${totalStale > 0 ? "Needs balance/txn update" : "All active accounts fresh"}</div>
       </div>
     </div>
   </div>
 </div>`;
+};
 
 export const renderBankCardsGrid = (
   summary: DashboardSummary,
   now: Date = new Date(),
 ): string => `<div id="finance-bank-cards">
   ${renderSummaryStrip(summary)}
+  <h2 class="h5 fw-semibold mb-3">Bank Accounts</h2>
   ${
     summary.bankCards.length === 0
-      ? `<div class="card shadow-sm">
-          <div class="card-body text-center py-5">
+      ? `<div class="card shadow-sm mb-4">
+          <div class="card-body text-center py-4">
             <p class="text-muted mb-3">No bank accounts match the current view.</p>
             <button
               type="button"
-              class="btn btn-primary"
+              class="btn btn-primary btn-sm"
               data-on:click="@get('/finance/modal/account')"
-            >+ Add Your First Account</button>
+            >+ Add Bank Account</button>
+          </div>
+        </div>`
+      : `<div class="row g-4 mb-4">
+          ${summary.bankCards.map((card) => renderBankCard(card, now)).join("")}
+        </div>`
+  }
+  <div class="d-flex justify-content-between align-items-center mb-3 mt-2">
+    <h2 class="h5 fw-semibold mb-0">Credit Cards</h2>
+  </div>
+  ${
+    summary.issuerCards.length === 0
+      ? `<div class="card shadow-sm">
+          <div class="card-body text-center py-4">
+            <p class="text-muted mb-3">No credit cards match the current view.</p>
+            <button
+              type="button"
+              class="btn btn-outline-primary btn-sm"
+              data-on:click="@get('/finance/modal/credit-card')"
+            >+ Add Credit Card</button>
           </div>
         </div>`
       : `<div class="row g-4">
-          ${summary.bankCards.map((card) => renderBankCard(card, now)).join("")}
+          ${summary.issuerCards.map((group) => renderIssuerCard(group, now)).join("")}
         </div>`
   }
 </div>`;
@@ -237,6 +267,7 @@ export const renderCreateAccountModal = (): string => `<div id="finance-modal-co
 
 export const renderCreateTransactionModal = (params: {
   readonly accounts: ReadonlyArray<AccountSummary>;
+  readonly categories?: ReadonlyArray<string>;
   readonly selectedAccountId?: number;
   readonly returnTo?: "dashboard" | "account";
 }): string => {
@@ -256,6 +287,7 @@ export const renderCreateTransactionModal = (params: {
           </div>
           <form data-on:submit__prevent="@post('${targetUrl}')">
             <div class="modal-body">
+              ${renderCategoryDatalist(params.categories ?? [])}
               <div class="mb-3">
                 <label class="form-label" for="txn-account-id">Account <span class="text-danger">*</span></label>
                 <select id="txn-account-id" class="form-select" data-bind:txn-account-id required>
@@ -288,6 +320,17 @@ export const renderCreateTransactionModal = (params: {
                 <label class="form-label" for="txn-description">Description</label>
                 <input id="txn-description" class="form-control" data-bind:txn-description placeholder="e.g. Direct Deposit, Groceries, Rent" />
               </div>
+              <div class="mb-3">
+                <label class="form-label" for="txn-category">Expense Primary Category</label>
+                <input
+                  id="txn-category"
+                  class="form-control"
+                  list="expense-categories-list"
+                  data-bind:txn-category
+                  placeholder="Optional for debits (always blank for credits)"
+                />
+                <div class="form-text">User-defined category for expenses; ignored for credits/deposits.</div>
+              </div>
               <div class="mb-0">
                 <label class="form-label" for="txn-notes">Notes</label>
                 <textarea id="txn-notes" rows="2" class="form-control" data-bind:txn-notes placeholder="Optional notes"></textarea>
@@ -306,6 +349,7 @@ export const renderCreateTransactionModal = (params: {
 
 export const renderFinanceDashboardPage = (params: {
   readonly summary: DashboardSummary;
+  readonly weeklyChart?: WeeklyExpensesVsBalanceSeries;
   readonly user: AuthenticatedPrincipal | null;
   readonly search?: string;
   readonly staleOnly?: boolean;
@@ -326,7 +370,18 @@ export const renderFinanceDashboardPage = (params: {
     txnAmount: "",
     txnOccurredAt: toDateTimeLocalValue(now),
     txnDescription: "",
+    txnCategory: "",
     txnNotes: "",
+    ccName: "",
+    ccIssuer: "",
+    ccLastFour: "",
+    ccTxnCardId: "",
+    ccTxnDirection: "debit",
+    ccTxnAmount: "",
+    ccTxnDate: "",
+    ccTxnPostedDate: "",
+    ccTxnDescription: "",
+    ccTxnCategory: "",
   });
 
   return renderLayout({
@@ -337,19 +392,22 @@ export const renderFinanceDashboardPage = (params: {
       <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3">
         <div>
           <h1 class="h3 mb-1">Finance Tracker</h1>
-          <p class="text-muted mb-0">Bank accounts grouped by institution, current balances, and stale-activity flags (&gt;7 days).</p>
+          <p class="text-muted mb-0">Bank accounts &amp; credit cards grouped by institution, current balances, and stale-activity flags (&gt;7 days).</p>
         </div>
-        <div class="d-flex gap-2">
+        <div class="d-flex flex-wrap gap-2">
           ${
             params.summary.totalAccounts > 0
-              ? `<button type="button" class="btn btn-outline-primary" data-on:click="@get('/finance/modal/transaction')">+ Record Transaction</button>`
+              ? `<button type="button" class="btn btn-outline-primary" data-on:click="@get('/finance/modal/transaction')">+ Record Bank Txn</button>`
               : ""
           }
-          <button type="button" class="btn btn-primary" data-on:click="@get('/finance/modal/account')">+ Add Account</button>
+          <button type="button" class="btn btn-outline-primary" data-on:click="@get('/finance/modal/credit-card')">+ Add Credit Card</button>
+          <button type="button" class="btn btn-primary" data-on:click="@get('/finance/modal/account')">+ Add Bank Account</button>
         </div>
       </div>
 
       ${renderFinanceAlert("none")}
+
+      ${params.weeklyChart ? renderExpensesVsBalanceCard(params.weeklyChart) : ""}
 
       <div class="card shadow-sm mb-4">
         <div class="card-body py-3">
@@ -434,7 +492,9 @@ export const renderAccountHeaderCard = (
 export const renderTransactionsTable = (
   accountId: number,
   transactions: ReadonlyArray<TransactionWithRunningBalance>,
+  categories: ReadonlyArray<string> = [],
 ): string => `<div id="account-transactions-card" class="card shadow-sm">
+  ${renderCategoryDatalist(categories)}
   <div class="card-header bg-white fw-semibold d-flex justify-content-between align-items-center">
     <span>Transaction History (${transactions.length})</span>
   </div>
@@ -444,6 +504,7 @@ export const renderTransactionsTable = (
         <tr>
           <th>Date &amp; Time</th>
           <th>Description</th>
+          <th>Category</th>
           <th>Notes</th>
           <th class="text-end">Amount</th>
           <th class="text-end">Running Balance</th>
@@ -453,12 +514,29 @@ export const renderTransactionsTable = (
       <tbody>
         ${
           transactions.length === 0
-            ? `<tr><td colspan="6" class="text-center text-muted py-4">No transactions recorded for this account yet.</td></tr>`
+            ? `<tr><td colspan="7" class="text-center text-muted py-4">No transactions recorded for this account yet.</td></tr>`
             : transactions
                 .map(
                   (txn) => `<tr>
                     <td class="text-nowrap">${escapeHtml(formatDisplayDateTime(txn.occurredAt))}</td>
                     <td class="fw-medium">${escapeHtml(txn.description || "—")}</td>
+                    <td>
+                      ${
+                        txn.amountCents <= 0
+                          ? `<form method="POST" action="/finance/accounts/${accountId}/transactions/${txn.id}/category" class="d-flex gap-1 m-0">
+                              <input
+                                name="category"
+                                list="expense-categories-list"
+                                class="form-control form-control-sm"
+                                style="min-width: 115px; max-width: 155px;"
+                                value="${escapeHtml(txn.expensePrimaryCategory ?? "")}"
+                                placeholder="Uncategorized"
+                              />
+                              <button type="submit" class="btn btn-outline-secondary btn-sm py-0 px-2" title="Save category">Save</button>
+                            </form>`
+                          : `<span class="text-muted small">—</span>`
+                      }
+                    </td>
                     <td class="text-muted small">${escapeHtml(txn.notes || "—")}</td>
                     <td class="text-end fw-semibold ${txn.amountCents >= 0 ? "text-success" : "text-danger"}">${escapeHtml(formatSignedCurrencyCents(txn.amountCents))}</td>
                     <td class="text-end fw-semibold">${escapeHtml(formatCurrencyCents(txn.runningBalanceCents))}</td>
@@ -521,7 +599,7 @@ export const renderAccountDetailPage = (params: {
   readonly now?: Date;
 }): string => {
   const now = params.now ?? new Date();
-  const { account, transactions, imports } = params.detail;
+  const { account, transactions, imports, categories } = params.detail;
 
   const initialSignals = JSON.stringify({
     editAcctName: account.name,
@@ -533,6 +611,7 @@ export const renderAccountDetailPage = (params: {
     txnAmount: "",
     txnOccurredAt: toDateTimeLocalValue(now),
     txnDescription: "",
+    txnCategory: "",
     txnNotes: "",
   });
 
@@ -554,7 +633,7 @@ export const renderAccountDetailPage = (params: {
 
       <div class="row g-4">
         <div class="col-lg-8">
-          ${renderTransactionsTable(account.id, transactions)}
+          ${renderTransactionsTable(account.id, transactions, categories)}
         </div>
         <div class="col-lg-4">
           <div class="card shadow-sm mb-3">
@@ -822,11 +901,10 @@ export const renderStagedImportWorkspace = (
           </div>
         </div>`;
 
-  const canCommitImmediately = pendingDuplicateCount === 0 && bv.isBalanced;
-  const needsMismatchAck = pendingDuplicateCount === 0 && !bv.isBalanced;
+  const hasValidationErrors = pendingDuplicateCount > 0 || !bv.isBalanced;
 
   return `<div id="staging-review-workspace">
-    <div class="card shadow-sm mb-4${bv.isBalanced ? " border-success-subtle" : " border-danger"}">
+    <div class="card shadow-sm mb-4${bv.isBalanced && !bv.existingBalanceWarning ? " border-success-subtle" : !bv.isBalanced ? " border-danger" : " border-warning"}">
       <div class="card-header bg-white d-flex flex-wrap justify-content-between align-items-center gap-2">
         <span class="fw-semibold">Balance Validation</span>
         ${balanceStatusBadge}
@@ -861,10 +939,31 @@ export const renderStagedImportWorkspace = (
           </div>
         </div>
         ${
+          bv.existingBalanceWarning
+            ? `<div class="alert alert-warning mt-3 mb-0 py-2 small" role="alert">
+                <strong>Existing records warning:</strong> ${escapeHtml(bv.existingBalanceWarning.message)}
+              </div>`
+            : ""
+        }
+        ${
           !bv.isBalanced
             ? `<div class="alert alert-danger mt-3 mb-0 py-2 small" role="alert">
                 Projected balance (${escapeHtml(formatCurrencyCents(bv.projectedBalanceCents))}) does not agree with the CSV Current balance (${escapeHtml(formatCurrencyCents(bv.expectedCsvBalanceCents ?? 0))}); difference: <strong>${escapeHtml(formatSignedCurrencyCents(bv.discrepancyCents ?? 0))}</strong>.
                 ${pendingDuplicateCount > 0 ? " Resolving the suspected duplicate(s) below may resolve this discrepancy." : ""}
+              </div>`
+            : ""
+        }
+        ${
+          bv.oldestMisalignedTransaction
+            ? `<div class="alert alert-info mt-3 mb-0 py-2 small" role="alert">
+                <strong>Oldest misaligned transaction:</strong>
+                CSV Row #${bv.oldestMisalignedTransaction.csvRowNumber} on
+                <strong>${escapeHtml(formatDisplayDateTime(bv.oldestMisalignedTransaction.occurredAt))}</strong>
+                — ${escapeHtml(bv.oldestMisalignedTransaction.description || "(No description)")}
+                (${escapeHtml(formatSignedCurrencyCents(bv.oldestMisalignedTransaction.amountCents))}):
+                computed running balance is <strong>${escapeHtml(formatCurrencyCents(bv.oldestMisalignedTransaction.computedBalanceCents))}</strong>
+                vs CSV Current balance <strong>${escapeHtml(formatCurrencyCents(bv.oldestMisalignedTransaction.csvCurrentBalanceCents))}</strong>
+                (difference: <strong>${escapeHtml(formatSignedCurrencyCents(bv.oldestMisalignedTransaction.discrepancyCents))}</strong>).
               </div>`
             : ""
         }
@@ -895,30 +994,28 @@ export const renderStagedImportWorkspace = (
           <form method="POST" action="${stageBase}/cancel" class="m-0">
             <button type="submit" class="btn btn-outline-secondary">Cancel Import</button>
           </form>
-          <form method="POST" action="${stageBase}/commit" class="d-flex flex-wrap align-items-center gap-2 m-0">
-            ${
-              needsMismatchAck
-                ? `<div class="form-check me-2">
+          ${
+            !hasValidationErrors
+              ? `<form method="POST" action="${stageBase}/commit" class="m-0">
+                  <button type="submit" class="btn btn-primary">Confirm &amp; Import (${keptRowCount} ${keptRowCount === 1 ? "row" : "rows"})</button>
+                </form>`
+              : `<form method="POST" action="${stageBase}/commit" class="d-flex flex-wrap align-items-center gap-2 m-0">
+                  <div class="form-check me-2">
                     <input
-                      id="allow-balance-mismatch"
-                      name="allowBalanceMismatch"
+                      id="force-upload-csv"
+                      name="forceUpload"
                       type="checkbox"
                       value="true"
                       class="form-check-input"
                       required
                     />
-                    <label class="form-check-label small text-danger fw-semibold" for="allow-balance-mismatch">
-                      Acknowledge balance mismatch
+                    <label class="form-check-label small text-danger fw-semibold" for="force-upload-csv">
+                      Force upload file as-is despite validation errors
                     </label>
-                  </div>`
-                : ""
-            }
-            <button
-              type="submit"
-              class="btn ${canCommitImmediately ? "btn-primary" : needsMismatchAck ? "btn-warning" : "btn-primary"}"
-              ${pendingDuplicateCount > 0 ? "disabled" : ""}
-            >Confirm &amp; Import (${keptRowCount} ${keptRowCount === 1 ? "row" : "rows"})</button>
-          </form>
+                  </div>
+                  <button type="submit" class="btn btn-warning">Force Import As-Is</button>
+                </form>`
+          }
         </div>
       </div>
     </div>

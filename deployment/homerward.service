@@ -1,0 +1,18 @@
+[Unit]
+# Template installed by deployment/deploy-vps.sh. The @PLACEHOLDERS@ are
+# substituted with deploy-time values before copying to
+# /etc/systemd/system/homerward.service on the VPS.
+Description=Homerward Finance Tracker web app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@APP_DIR@
+ExecStart=/bin/bash -lc 'set -a; [ -f "@ENV_FILE@" ] && source "@ENV_FILE@"; exec "@NODE_BIN@" "@APP_DIR@/dist/index.js"'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

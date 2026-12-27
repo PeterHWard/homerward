@@ -3,11 +3,17 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Effect, ManagedRuntime } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
-import { makeAppConfigLayer } from "../src/config.js";
+import { makeAppConfig, makeAppConfigLayer } from "../src/config.js";
+import { openSqliteAppDatabase } from "../src/db.js";
 import { AuthService } from "../src/features/auth/service.js";
-import { CsvParseError, parseBankCsv } from "../src/features/finance/csv.js";
+import {
+  CsvParseError,
+  parseBankCsv,
+  parseCreditCardCsv,
+} from "../src/features/finance/csv.js";
 import {
   computeAccountStaleness,
   parseDollarsToCents,
@@ -365,6 +371,70 @@ describe("CSV transaction import", () => {
     expect(() => parseBankCsv("Wrong,Header\n1,2")).toThrow(CsvParseError);
   });
 
+  it("migrates an existing legacy SQLite database into common transactions + bank_transactions losslessly", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-migrate-"));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, "legacy.db");
+
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        institution_name TEXT NOT NULL COLLATE NOCASE,
+        last_four TEXT NOT NULL,
+        account_type TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (institution_name, last_four)
+      );
+      CREATE TABLE transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        occurred_at TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO accounts (id, name, institution_name, last_four, account_type, created_at, updated_at)
+        VALUES (1, 'Legacy Checking', 'Chase', '1111', 'checking', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO transactions (id, account_id, occurred_at, amount_cents, description, notes, created_at)
+        VALUES (10, 1, '2026-12-01', -2500, 'Legacy Coffee', '', '2026-12-01T00:00:00Z');
+    `);
+    legacy.close();
+
+    const db = openSqliteAppDatabase(makeAppConfig({ dbPath }));
+    try {
+      const commonCols = await db.query<{ readonly name: string }>(
+        "PRAGMA table_info(transactions)",
+      );
+      expect(commonCols.map((c) => c.name)).toEqual(["transaction_id"]);
+
+      const bankCols = await db.query<{ readonly name: string }>(
+        "PRAGMA table_info(bank_transactions)",
+      );
+      expect(bankCols.some((c) => c.name === "transaction_id")).toBe(true);
+      expect(bankCols.some((c) => c.name === "import_id")).toBe(true);
+      expect(bankCols.some((c) => c.name === "expense_primary_category")).toBe(
+        true,
+      );
+
+      const migrated = await db.queryOne<{
+        readonly transaction_id: number;
+        readonly description: string;
+        readonly amount_cents: number;
+      }>("SELECT transaction_id, description, amount_cents FROM bank_transactions WHERE id = 10");
+      expect(migrated).toEqual({
+        transaction_id: 10,
+        description: "Legacy Coffee",
+        amount_cents: -2500,
+      });
+    } finally {
+      await db.close();
+    }
+  });
+
   it("seeds opening balance on empty accounts, deduplicates overlapping re-uploads, and handles multipart HTTP upload", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-csv-"));
     tempDirs.push(dir);
@@ -686,6 +756,455 @@ describe("CSV transaction import", () => {
       );
       expect(detailAfterCancel.transactions.length).toBe(4);
       expect(detailAfterCancel.imports.length).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await runtime.dispose();
+    }
+  });
+
+  it("warns on misaligned existing records, locates oldest misaligned transaction, and supports force upload", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-val-"));
+    tempDirs.push(dir);
+
+    const configLayer = makeAppConfigLayer({
+      dbPath: path.join(dir, "val.db"),
+      auth: {
+        enabled: false,
+        cookieSecret: "",
+        cookieName: "homerward_auth",
+        cookieSecure: false,
+        cookieMaxAgeSeconds: 3600,
+        requiredRole: "USER",
+        passwordIterations: 1000,
+        passwordKeyLengthBits: 512,
+      },
+    });
+    const runtime = ManagedRuntime.make(makeAppLayer(configLayer));
+
+    try {
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const finance = yield* FinanceService;
+          const acct = yield* finance.createAccount({
+            name: "Validation Checking",
+            institutionName: "SoFi",
+            lastFour: "7777",
+            accountType: "checking",
+            openingBalanceDollars: "1000.00",
+            openingBalanceAt: "2026-12-01",
+          });
+
+          // Upload a CSV where existing records ($1,000.00) do NOT match CSV starting balance ($1,050.00)
+          // AND row 3 is already misaligned ($1,000 - $50 = $950 vs CSV $1,000)
+          const badCsv = [
+            "Date,Description,Type,Amount,Current balance,Status",
+            "2026-12-14,Deposit,ACH,100.00,1100.00,Posted",
+            "2026-12-12,Dinner,DEBIT_CARD,-50.00,1000.00,Posted",
+          ].join("\n");
+
+          const staged = yield* finance.stageTransactionsCsv({
+            accountId: acct.id,
+            csvText: badCsv,
+            filename: "misaligned.csv",
+          });
+
+          // Existing records warning triggered ($1000 existing vs $1050 expected before Dec 12)
+          expect(staged.balanceValidation.existingBalanceWarning).not.toBeNull();
+          expect(
+            staged.balanceValidation.existingBalanceWarning!.discrepancyCents,
+          ).toBe(-5000);
+
+          // Merged balance is not balanced
+          expect(staged.balanceValidation.isBalanced).toBe(false);
+          expect(staged.balanceValidation.discrepancyCents).toBe(-5000);
+
+          // Oldest misaligned transaction is CSV Row #3 (2026-12-12 Dinner)
+          expect(
+            staged.balanceValidation.oldestMisalignedTransaction,
+          ).toMatchObject({
+            csvRowNumber: 3,
+            occurredAt: "2026-12-12",
+            description: "Dinner",
+            computedBalanceCents: 95000,
+            csvCurrentBalanceCents: 100000,
+            discrepancyCents: -5000,
+          });
+
+          // Normal commit rejects
+          const rejected = yield* finance
+            .commitStagedImport(acct.id, staged.staging.stagingId)
+            .pipe(Effect.either);
+          expect(rejected._tag).toBe("Left");
+
+          // Force upload commits as-is despite validation errors
+          const forced = yield* finance.commitStagedImport(
+            acct.id,
+            staged.staging.stagingId,
+            { forceUpload: true },
+          );
+          expect(forced.importedCount).toBe(2);
+          expect(forced.importId).not.toBeNull();
+
+          const detail = yield* finance.getAccountDetail(acct.id);
+          expect(detail.transactions.length).toBe(3);
+          expect(detail.account.currentBalanceCents).toBe(105000);
+        }),
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("enforces expense_primary_category (user-defined on debits, always null on credits) and common transaction_id", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-cat-"));
+    tempDirs.push(dir);
+
+    const configLayer = makeAppConfigLayer({
+      dbPath: path.join(dir, "cat.db"),
+      auth: {
+        enabled: false,
+        cookieSecret: "",
+        cookieName: "homerward_auth",
+        cookieSecure: false,
+        cookieMaxAgeSeconds: 3600,
+        requiredRole: "USER",
+        passwordIterations: 1000,
+        passwordKeyLengthBits: 512,
+      },
+    });
+    const runtime = ManagedRuntime.make(makeAppLayer(configLayer));
+
+    try {
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const finance = yield* FinanceService;
+          const acct = yield* finance.createAccount({
+            name: "Daily Checking",
+            institutionName: "Chase",
+            lastFour: "2222",
+            accountType: "checking",
+          });
+          const card = yield* finance.createCreditCard({
+            name: "Venture X",
+            issuer: "Capital One",
+            lastFourDigits: "2699",
+          });
+
+          const bankDebit = yield* finance.createTransaction({
+            accountId: acct.id,
+            occurredAt: "2026-12-20",
+            amountDollars: "45.00",
+            direction: "debit",
+            description: "Supermarket",
+            expensePrimaryCategory: "Groceries",
+          });
+          expect(bankDebit.expensePrimaryCategory).toBe("Groceries");
+
+          const bankCredit = yield* finance.createTransaction({
+            accountId: acct.id,
+            occurredAt: "2026-12-21",
+            amountDollars: "1000.00",
+            direction: "credit",
+            description: "Payroll",
+            expensePrimaryCategory: "ShouldBeIgnored",
+          });
+          expect(bankCredit.expensePrimaryCategory).toBeNull();
+
+          // Attempting to set category on a bank credit keeps it null
+          const updatedCredit = yield* finance.updateBankTransactionCategory(
+            acct.id,
+            bankCredit.id,
+            "Income",
+          );
+          expect(updatedCredit.expensePrimaryCategory).toBeNull();
+
+          const ccCharge = yield* finance.createCreditCardTransaction({
+            creditCardId: card.id,
+            date: "2026-12-20",
+            amountDollars: "3.00",
+            direction: "debit",
+            description: "MTA*NYCT PAYGO",
+            expensePrimaryCategory: "Transit",
+          });
+          expect(ccCharge.expensePrimaryCategory).toBe("Transit");
+
+          const ccPayment = yield* finance.createCreditCardTransaction({
+            creditCardId: card.id,
+            date: "2026-12-22",
+            amountDollars: "3.00",
+            direction: "credit",
+            description: "Autopay",
+            expensePrimaryCategory: "ShouldBeNull",
+          });
+          expect(ccPayment.expensePrimaryCategory).toBeNull();
+
+          // All transaction_ids are unique across bank & credit card tables
+          const ids = new Set([
+            bankDebit.transactionId,
+            bankCredit.transactionId,
+            ccCharge.transactionId,
+            ccPayment.transactionId,
+          ]);
+          expect(ids.size).toBe(4);
+
+          const categories = yield* finance.listExpenseCategories();
+          expect(categories).toEqual(["Groceries", "Transit"]);
+        }),
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("Credit cards & credit card CSV import", () => {
+  it("parses Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit CSV", () => {
+    const csv = [
+      "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit",
+      "2026-12-20,2026-12-22,2699,MTA*NYCT PAYGO,Other Travel,3.00,",
+      "2026-12-21,2026-12-23,2699,CAPITAL ONE AUTOPAY,Payment/Credit,,50.00",
+    ].join("\n");
+
+    const parsed = parseCreditCardCsv(csv);
+    expect(parsed.format).toBe("capital_one");
+    expect(parsed.transactions.length).toBe(2);
+    expect(parsed.transactions[0]).toMatchObject({
+      date: "2026-12-20",
+      postedDate: "2026-12-22",
+      cardNo: "2699",
+      description: "MTA*NYCT PAYGO",
+      expensePrimaryCategory: "Other Travel",
+      amountCents: 300,
+    });
+    expect(parsed.transactions[1]).toMatchObject({
+      date: "2026-12-21",
+      postedDate: "2026-12-23",
+      cardNo: "2699",
+      description: "CAPITAL ONE AUTOPAY",
+      expensePrimaryCategory: null,
+      amountCents: -5000,
+    });
+  });
+
+  it("enforces credit card constraints, stages CSV with duplicate & balance checks, supports force upload and undo over HTTP", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-cc-"));
+    tempDirs.push(dir);
+
+    const configLayer = makeAppConfigLayer({
+      dbPath: path.join(dir, "cc.db"),
+      auth: {
+        enabled: true,
+        cookieSecret: "cc-test-secret",
+        cookieName: "homerward_auth",
+        cookieSecure: false,
+        cookieMaxAgeSeconds: 3600,
+        requiredRole: "USER",
+        passwordIterations: 1000,
+        passwordKeyLengthBits: 512,
+      },
+    });
+    const runtime = ManagedRuntime.make(makeAppLayer(configLayer));
+    const server = createServer((req, res) => {
+      void runtime.runPromise(handleHttpRequest(req, res));
+    });
+
+    try {
+      const cardId = await runtime.runPromise(
+        Effect.gen(function* () {
+          const auth = yield* AuthService;
+          yield* auth.createOrUpdateUser({
+            email: "cc@example.com",
+            password: "CcPassword123!",
+            roles: ["USER"],
+          });
+          const finance = yield* FinanceService;
+          const card = yield* finance.createCreditCard({
+            name: "Capital One Savor",
+            issuer: "Capital One",
+            lastFourDigits: "2699",
+          });
+
+          // Duplicate name rejected
+          const dupName = yield* finance
+            .createCreditCard({
+              name: "capital one savor",
+              issuer: "Chase",
+              lastFourDigits: "9999",
+            })
+            .pipe(Effect.either);
+          expect(dupName._tag).toBe("Left");
+
+          // Duplicate (issuer, last_four_digits) rejected
+          const dupIssuerLast4 = yield* finance
+            .createCreditCard({
+              name: "Another CapOne",
+              issuer: "capital one",
+              lastFourDigits: "2699",
+            })
+            .pipe(Effect.either);
+          expect(dupIssuerLast4._tag).toBe("Left");
+
+          // Same last 4 at different issuer allowed
+          const otherIssuer = yield* finance.createCreditCard({
+            name: "Chase Freedom",
+            issuer: "Chase",
+            lastFourDigits: "2699",
+          });
+          expect(otherIssuer.lastFourDigits).toBe("2699");
+
+          return card.id;
+        }),
+      );
+
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const { port } = server.address() as AddressInfo;
+      const base = `http://127.0.0.1:${port}`;
+
+      const loginRes = await fetch(`${base}/login`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          email: "cc@example.com",
+          password: "CcPassword123!",
+          next: `/finance/credit-cards/${cardId}`,
+        }),
+      });
+      const cookie = (loginRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+      // Upload CSV with expected balance $28.00 (3.00 + 25.00 = 28.00)
+      const csv1 = [
+        "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit",
+        "2026-12-20,2026-12-22,2699,MTA*NYCT PAYGO,Other Travel,3.00,",
+        "2026-12-21,2026-12-22,2699,BISTRO,Dining,25.00,",
+      ].join("\n");
+
+      const form1 = new FormData();
+      form1.append("file", new File([csv1], "capone.csv", { type: "text/csv" }));
+      form1.append("expectedBalance", "28.00");
+
+      const upload1 = await fetch(
+        `${base}/finance/credit-cards/${cardId}/import-csv`,
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: { Cookie: cookie },
+          body: form1,
+        },
+      );
+      expect(upload1.status).toBe(303);
+      const stageLoc1 = upload1.headers.get("location") ?? "";
+      const stagingId1 = decodeURIComponent(stageLoc1.split("/").pop()!);
+
+      const commit1 = await fetch(
+        `${base}/finance/credit-cards/${cardId}/imports/stage/${encodeURIComponent(stagingId1)}/commit`,
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: { Cookie: cookie },
+        },
+      );
+      expect(commit1.status).toBe(303);
+
+      const detail1 = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.getCreditCardDetail(cardId)),
+      );
+      expect(detail1.card.currentBalanceCents).toBe(2800);
+      expect(detail1.transactions.length).toBe(2);
+      expect(detail1.imports.length).toBe(1);
+
+      // Re-upload overlapping CSV with a duplicate ($3.00 on 2026-12-20) + a new $10.00 payment
+      // Expected balance: $18.00 (28.00 - 10.00)
+      const csv2 = [
+        "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit",
+        "2026-12-20,2026-12-22,2699,MTA*NYCT PAYGO,Other Travel,3.00,",
+        "2026-12-23,2026-12-24,2699,PAYMENT,Payment/Credit,,10.00",
+      ].join("\n");
+
+      const form2 = new FormData();
+      form2.append(
+        "file",
+        new File([csv2], "capone-2.csv", { type: "text/csv" }),
+      );
+      form2.append("expectedBalance", "18.00");
+
+      const upload2 = await fetch(
+        `${base}/finance/credit-cards/${cardId}/import-csv`,
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: { Cookie: cookie },
+          body: form2,
+        },
+      );
+      const stagingId2 = decodeURIComponent(
+        (upload2.headers.get("location") ?? "").split("/").pop()!,
+      );
+
+      const review2 = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) =>
+          f.getStagedCreditCardImportReview(cardId, stagingId2),
+        ),
+      );
+      expect(review2.duplicates.length).toBe(1);
+      expect(review2.balanceValidation.isBalanced).toBe(true); // pending dup excluded from kept sum
+
+      // Drop the duplicate via SSE decision endpoint
+      const dupRowId = review2.duplicates[0]!.row.id;
+      const decRes = await fetch(
+        `${base}/finance/credit-cards/${cardId}/imports/stage/${encodeURIComponent(stagingId2)}/rows/${dupRowId}/decision?decision=drop&index=0`,
+        {
+          method: "POST",
+          headers: { Cookie: cookie, Accept: "text/event-stream" },
+        },
+      );
+      expect(decRes.status).toBe(200);
+
+      const commit2 = await fetch(
+        `${base}/finance/credit-cards/${cardId}/imports/stage/${encodeURIComponent(stagingId2)}/commit`,
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: { Cookie: cookie },
+        },
+      );
+      expect(commit2.status).toBe(303);
+
+      const detail2 = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.getCreditCardDetail(cardId)),
+      );
+      expect(detail2.card.currentBalanceCents).toBe(1800);
+      expect(detail2.transactions.length).toBe(3);
+
+      // Undo second import restores $28.00
+      const secondImp = detail2.imports.find(
+        (imp) => imp.importId !== detail1.imports[0]!.importId,
+      )!;
+      const undoRes = await fetch(
+        `${base}/finance/credit-cards/${cardId}/imports/${encodeURIComponent(secondImp.importId)}`,
+        {
+          method: "DELETE",
+          headers: { Cookie: cookie, Accept: "text/event-stream" },
+        },
+      );
+      expect(undoRes.status).toBe(200);
+
+      const detailAfterUndo = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.getCreditCardDetail(cardId)),
+      );
+      expect(detailAfterUndo.card.currentBalanceCents).toBe(2800);
+      expect(detailAfterUndo.transactions.length).toBe(2);
+
+      // Dashboard renders the Credit Cards section with issuer card
+      const dashRes = await fetch(`${base}/finance`, {
+        headers: { Cookie: cookie },
+      });
+      expect(dashRes.status).toBe(200);
+      const dashHtml = await dashRes.text();
+      expect(dashHtml).toContain('data-issuer-card="Capital One"');
+      expect(dashHtml).toContain("Capital One Savor");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await runtime.dispose();

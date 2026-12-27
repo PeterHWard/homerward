@@ -1,7 +1,7 @@
 import type { AuthenticatedPrincipal } from "../http/router.js";
 import { escapeHtml } from "./html.js";
 
-export type NavKey = "dashboard";
+export type NavKey = "dashboard" | "expenses";
 
 export interface PageLayoutOptions {
   readonly title: string;
@@ -47,6 +47,10 @@ export const renderLayout = ({
             class="nav-link${activeNav === "dashboard" ? " active fw-semibold" : ""}"
             href="/finance"
           >Dashboard</a>
+          <a
+            class="nav-link${activeNav === "expenses" ? " active fw-semibold" : ""}"
+            href="/finance/expenses"
+          >Expenses Report</a>
         </div>
         ${
           user

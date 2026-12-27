@@ -41,15 +41,22 @@ export interface DashboardSummary {
   readonly totalAccounts: number;
   readonly staleAccounts: number;
   readonly bankCards: ReadonlyArray<BankCardGroup>;
+  readonly totalCreditCardBalanceCents: number;
+  readonly totalCreditCards: number;
+  readonly staleCreditCards: number;
+  readonly issuerCards: ReadonlyArray<IssuerCardGroup>;
 }
 
 export interface TransactionRecord {
   readonly id: number;
+  readonly transactionId: number;
   readonly accountId: number;
   readonly occurredAt: string;
   readonly amountCents: number;
   readonly description: string;
   readonly notes: string;
+  readonly expensePrimaryCategory: string | null;
+  readonly isCreditCardPayment: boolean;
   readonly importId: string | null;
   readonly createdAt: string;
 }
@@ -89,6 +96,7 @@ export interface CreateTransactionInput {
   readonly direction?: "credit" | "debit" | "signed";
   readonly description: string;
   readonly notes?: string;
+  readonly expensePrimaryCategory?: string | null;
 }
 
 export interface ImportCsvInput {
@@ -131,6 +139,7 @@ export interface StagedImportRowRecord {
   readonly amountCents: number;
   readonly description: string;
   readonly notes: string;
+  readonly expensePrimaryCategory: string | null;
   readonly currentBalanceCents: number | null;
   readonly isSuspectedDuplicate: boolean;
   readonly decision: StagingRowDecision;
@@ -141,8 +150,27 @@ export interface StagedDuplicateReviewItem {
   readonly matchingExisting: ReadonlyArray<TransactionRecord>;
 }
 
+export interface ExistingBalanceWarning {
+  readonly existingSumCents: number;
+  readonly expectedExistingBalanceCents: number;
+  readonly discrepancyCents: number;
+  readonly referenceDate: string;
+  readonly message: string;
+}
+
+export interface MisalignedTransactionInfo {
+  readonly csvRowNumber: number;
+  readonly occurredAt: string;
+  readonly description: string;
+  readonly amountCents: number;
+  readonly computedBalanceCents: number;
+  readonly csvCurrentBalanceCents: number;
+  readonly discrepancyCents: number;
+}
+
 export interface BalanceValidationSummary {
   readonly existingBalanceCents: number;
+  readonly existingBalanceWarning: ExistingBalanceWarning | null;
   readonly seededOpeningBalanceCents: number | null;
   readonly keptCsvSumCents: number;
   readonly projectedBalanceCents: number;
@@ -150,6 +178,7 @@ export interface BalanceValidationSummary {
   readonly expectedCsvBalanceAt: string | null;
   readonly discrepancyCents: number | null;
   readonly isBalanced: boolean;
+  readonly oldestMisalignedTransaction: MisalignedTransactionInfo | null;
   readonly internalBalanceMismatches: ReadonlyArray<{
     readonly csvRowNumber: number;
     readonly occurredAt: string;
@@ -167,6 +196,146 @@ export interface StagedImportReviewData {
   readonly keptRowCount: number;
   readonly droppedRowCount: number;
   readonly balanceValidation: BalanceValidationSummary;
+}
+
+// --- Credit Cards ---
+
+export interface CreditCardRecord {
+  readonly id: number;
+  readonly name: string;
+  readonly issuer: string;
+  readonly lastFourDigits: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreditCardSummary extends CreditCardRecord {
+  readonly currentBalanceCents: number;
+  readonly lastTransactionAt: string | null;
+  readonly transactionCount: number;
+}
+
+export interface CreditCardViewModel extends CreditCardSummary {
+  readonly isStale: boolean;
+  readonly daysSinceLastTransaction: number | null;
+}
+
+export interface IssuerCardGroup {
+  readonly issuer: string;
+  readonly cards: ReadonlyArray<CreditCardViewModel>;
+  readonly totalBalanceCents: number;
+  readonly latestBalanceAt: string | null;
+  readonly staleCardCount: number;
+}
+
+export interface CreditCardTransactionRecord {
+  readonly id: number;
+  readonly creditCardId: number;
+  readonly transactionId: number;
+  readonly amountCents: number;
+  readonly expensePrimaryCategory: string | null;
+  readonly description: string;
+  readonly date: string;
+  readonly postedDate: string | null;
+  readonly importId: string | null;
+  readonly createdAt: string;
+}
+
+export interface CreditCardTransactionWithRunningBalance
+  extends CreditCardTransactionRecord {
+  readonly runningBalanceCents: number;
+}
+
+export interface CreditCardImportRecord {
+  readonly importId: string;
+  readonly creditCardId: number;
+  readonly filename: string;
+  readonly importedAt: string;
+  readonly transactionCount: number;
+}
+
+export interface CreateCreditCardInput {
+  readonly name: string;
+  readonly issuer: string;
+  readonly lastFourDigits: string;
+}
+
+export interface UpdateCreditCardInput {
+  readonly name: string;
+  readonly issuer: string;
+  readonly lastFourDigits: string;
+}
+
+export interface CreateCreditCardTransactionInput {
+  readonly creditCardId: number;
+  readonly date: string;
+  readonly postedDate?: string | null;
+  readonly amountDollars: string;
+  readonly direction?: "debit" | "credit" | "signed";
+  readonly description: string;
+  readonly expensePrimaryCategory?: string | null;
+}
+
+export interface ImportCreditCardCsvInput {
+  readonly creditCardId: number;
+  readonly csvText: string;
+  readonly filename?: string;
+  readonly expectedBalanceDollars?: string;
+}
+
+export interface ImportCreditCardCsvResult {
+  readonly importId: string | null;
+  readonly importedCount: number;
+  readonly skippedDuplicateCount: number;
+}
+
+export interface StagedCreditCardImportRecord {
+  readonly stagingId: string;
+  readonly creditCardId: number;
+  readonly filename: string;
+  readonly expectedBalanceCents: number | null;
+  readonly createdAt: string;
+}
+
+export interface StagedCreditCardImportRowRecord {
+  readonly id: number;
+  readonly stagingId: string;
+  readonly rowOrder: number;
+  readonly csvRowNumber: number;
+  readonly date: string;
+  readonly postedDate: string | null;
+  readonly cardNo: string;
+  readonly amountCents: number;
+  readonly description: string;
+  readonly expensePrimaryCategory: string | null;
+  readonly isSuspectedDuplicate: boolean;
+  readonly decision: StagingRowDecision;
+}
+
+export interface StagedCreditCardDuplicateReviewItem {
+  readonly row: StagedCreditCardImportRowRecord;
+  readonly matchingExisting: ReadonlyArray<CreditCardTransactionRecord>;
+}
+
+export interface CreditCardBalanceValidationSummary {
+  readonly existingBalanceCents: number;
+  readonly keptCsvSumCents: number;
+  readonly projectedBalanceCents: number;
+  readonly expectedBalanceCents: number | null;
+  readonly discrepancyCents: number | null;
+  readonly isBalanced: boolean;
+  readonly mismatchedCardNoCount: number;
+}
+
+export interface StagedCreditCardImportReviewData {
+  readonly staging: StagedCreditCardImportRecord;
+  readonly card: CreditCardViewModel;
+  readonly rows: ReadonlyArray<StagedCreditCardImportRowRecord>;
+  readonly duplicates: ReadonlyArray<StagedCreditCardDuplicateReviewItem>;
+  readonly pendingDuplicateCount: number;
+  readonly keptRowCount: number;
+  readonly droppedRowCount: number;
+  readonly balanceValidation: CreditCardBalanceValidationSummary;
 }
 
 export class FinanceValidationError extends Data.TaggedError(
@@ -290,9 +459,22 @@ export const toAccountViewModel = (
   };
 };
 
+export const toCreditCardViewModel = (
+  card: CreditCardSummary,
+  now: Date = new Date(),
+): CreditCardViewModel => {
+  const staleness = computeAccountStaleness(card.lastTransactionAt, now);
+  return {
+    ...card,
+    isStale: staleness.isStale,
+    daysSinceLastTransaction: staleness.daysSinceLastTransaction,
+  };
+};
+
 export const buildDashboardSummary = (
   accounts: ReadonlyArray<AccountSummary>,
   options?: {
+    readonly creditCards?: ReadonlyArray<CreditCardSummary>;
     readonly now?: Date;
     readonly search?: string;
     readonly staleOnly?: boolean;
@@ -385,6 +567,80 @@ export const buildDashboardSummary = (
     }
   }
 
+  const allCardViews = (options?.creditCards ?? []).map((c) =>
+    toCreditCardViewModel(c, now),
+  );
+  const filteredCards = allCardViews.filter((c) => {
+    if (staleOnly && !c.isStale) return false;
+    if (!query) return true;
+    return (
+      c.name.toLowerCase().includes(query) ||
+      c.issuer.toLowerCase().includes(query) ||
+      c.lastFourDigits.includes(query) ||
+      "credit card".includes(query)
+    );
+  });
+
+  const issuerMap = new Map<
+    string,
+    {
+      issuer: string;
+      cards: CreditCardViewModel[];
+      totalBalanceCents: number;
+      latestBalanceAt: string | null;
+      staleCardCount: number;
+    }
+  >();
+
+  for (const card of filteredCards) {
+    const key = card.issuer.toLowerCase();
+    let group = issuerMap.get(key);
+    if (!group) {
+      group = {
+        issuer: card.issuer,
+        cards: [],
+        totalBalanceCents: 0,
+        latestBalanceAt: null,
+        staleCardCount: 0,
+      };
+      issuerMap.set(key, group);
+    }
+    group.cards.push(card);
+    group.totalBalanceCents += card.currentBalanceCents;
+    if (card.isStale) {
+      group.staleCardCount += 1;
+    }
+    if (card.lastTransactionAt) {
+      if (
+        !group.latestBalanceAt ||
+        parseTimestampMs(card.lastTransactionAt) >
+          parseTimestampMs(group.latestBalanceAt)
+      ) {
+        group.latestBalanceAt = card.lastTransactionAt;
+      }
+    }
+  }
+
+  const issuerCards: IssuerCardGroup[] = Array.from(issuerMap.values())
+    .sort((a, b) =>
+      a.issuer.localeCompare(b.issuer, undefined, { sensitivity: "base" }),
+    )
+    .map((g) => ({
+      ...g,
+      cards: [...g.cards].sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+      ),
+    }));
+
+  let totalCreditCardBalanceCents = 0;
+  let staleCreditCards = 0;
+  for (const card of allCardViews) {
+    totalCreditCardBalanceCents += card.currentBalanceCents;
+    if (card.isStale) {
+      staleCreditCards += 1;
+    }
+  }
+
   return {
     totalBalanceCents,
     checkingBalanceCents,
@@ -392,6 +648,10 @@ export const buildDashboardSummary = (
     totalAccounts: allViews.length,
     staleAccounts,
     bankCards,
+    totalCreditCardBalanceCents,
+    totalCreditCards: allCardViews.length,
+    staleCreditCards,
+    issuerCards,
   };
 };
 
@@ -413,6 +673,26 @@ export const withRunningBalances = (
     running += txn.amountCents;
     return { ...txn, runningBalanceCents: running };
   });
+
+  return computed.reverse();
+};
+
+export const withCreditCardRunningBalances = (
+  transactions: ReadonlyArray<CreditCardTransactionRecord>,
+): ReadonlyArray<CreditCardTransactionWithRunningBalance> => {
+  const ascending = [...transactions].sort((a, b) => {
+    const tDiff = parseTimestampMs(a.date) - parseTimestampMs(b.date);
+    if (tDiff !== 0) return tDiff;
+    return a.id - b.id;
+  });
+
+  let running = 0;
+  const computed: CreditCardTransactionWithRunningBalance[] = ascending.map(
+    (txn) => {
+      running += txn.amountCents;
+      return { ...txn, runningBalanceCents: running };
+    },
+  );
 
   return computed.reverse();
 };

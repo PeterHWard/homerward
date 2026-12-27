@@ -274,3 +274,169 @@ export const parseBankCsv = (
     skippedOtherStatusCount,
   };
 };
+
+export type CreditCardCsvFormatId = "capital_one";
+
+export interface ParsedCreditCardCsvTransaction {
+  readonly date: string;
+  readonly postedDate: string | null;
+  readonly cardNo: string;
+  readonly description: string;
+  readonly expensePrimaryCategory: string | null;
+  readonly amountCents: number;
+  readonly rowNumber: number;
+}
+
+export interface ParseCreditCardCsvResult {
+  readonly format: CreditCardCsvFormatId;
+  readonly transactions: ReadonlyArray<ParsedCreditCardCsvTransaction>;
+}
+
+const CAPITAL_ONE_HEADERS = [
+  "transaction date",
+  "posted date",
+  "card no.",
+  "description",
+  "category",
+  "debit",
+  "credit",
+] as const;
+
+export const detectCreditCardCsvFormat = (
+  headerRow: ReadonlyArray<string>,
+): CreditCardCsvFormatId | null => {
+  const normalized = headerRow.map(normalizeHeader);
+  if (
+    normalized.length === CAPITAL_ONE_HEADERS.length &&
+    CAPITAL_ONE_HEADERS.every((expected, idx) => normalized[idx] === expected)
+  ) {
+    return "capital_one";
+  }
+  return null;
+};
+
+/**
+ * Parses credit card CSVs with header:
+ *   Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit
+ *
+ * Sign convention for credit cards:
+ *   - Debit (charge / expense) -> positive amountCents (increases balance owed), category preserved
+ *   - Credit (payment / refund) -> negative amountCents (reduces balance owed), category always null
+ */
+export const parseCreditCardCsv = (
+  csvText: string,
+): ParseCreditCardCsvResult => {
+  const records = parseCsvRecords(csvText);
+  if (records.length === 0) {
+    throw new CsvParseError("CSV file is empty.");
+  }
+
+  const headerRow = records[0]!;
+  const format = detectCreditCardCsvFormat(headerRow);
+  if (!format) {
+    throw new CsvParseError(
+      'Unsupported credit card CSV header. Expected: "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit".',
+    );
+  }
+
+  if (records.length === 1) {
+    throw new CsvParseError(
+      "CSV file contains a header but no transaction rows.",
+    );
+  }
+
+  const parsed: ParsedCreditCardCsvTransaction[] = [];
+
+  for (let i = 1; i < records.length; i += 1) {
+    const row = records[i]!;
+    const rowNumber = i + 1;
+
+    if (row.length < CAPITAL_ONE_HEADERS.length) {
+      throw new CsvParseError(
+        `Row ${rowNumber} has ${row.length} column(s); expected ${CAPITAL_ONE_HEADERS.length}.`,
+      );
+    }
+
+    const rawDate = row[0] ?? "";
+    const rawPostedDate = (row[1] ?? "").trim();
+    const cardNo = (row[2] ?? "").trim();
+    const description = (row[3] ?? "").trim();
+    const rawCategory = (row[4] ?? "").trim();
+    const rawDebit = (row[5] ?? "").trim();
+    const rawCredit = (row[6] ?? "").trim();
+
+    const date = normalizeCsvDate(rawDate);
+    if (!date) {
+      throw new CsvParseError(
+        `Row ${rowNumber}: invalid Transaction Date "${rawDate.trim()}".`,
+      );
+    }
+
+    let postedDate: string | null = null;
+    if (rawPostedDate.length > 0) {
+      const normalizedPosted = normalizeCsvDate(rawPostedDate);
+      if (!normalizedPosted) {
+        throw new CsvParseError(
+          `Row ${rowNumber}: invalid Posted Date "${rawPostedDate}".`,
+        );
+      }
+      postedDate = normalizedPosted;
+    }
+
+    if (rawDebit.length > 0 && rawCredit.length > 0) {
+      throw new CsvParseError(
+        `Row ${rowNumber}: both Debit and Credit columns are populated.`,
+      );
+    }
+    if (rawDebit.length === 0 && rawCredit.length === 0) {
+      throw new CsvParseError(
+        `Row ${rowNumber}: neither Debit nor Credit amount is provided.`,
+      );
+    }
+
+    let amountCents: number;
+    let expensePrimaryCategory: string | null;
+
+    if (rawDebit.length > 0) {
+      const parsedDebit = parseDollarsToCents(rawDebit);
+      if (parsedDebit === null) {
+        throw new CsvParseError(
+          `Row ${rowNumber}: invalid Debit amount "${rawDebit}".`,
+        );
+      }
+      amountCents = Math.abs(parsedDebit);
+      expensePrimaryCategory = rawCategory.length > 0 ? rawCategory : null;
+    } else {
+      const parsedCredit = parseDollarsToCents(rawCredit);
+      if (parsedCredit === null) {
+        throw new CsvParseError(
+          `Row ${rowNumber}: invalid Credit amount "${rawCredit}".`,
+        );
+      }
+      amountCents = -Math.abs(parsedCredit);
+      // Categories are always null for credits
+      expensePrimaryCategory = null;
+    }
+
+    if (amountCents === 0) {
+      throw new CsvParseError(
+        `Row ${rowNumber}: transaction amount cannot be $0.00.`,
+      );
+    }
+
+    parsed.push({
+      date,
+      postedDate,
+      cardNo,
+      description,
+      expensePrimaryCategory,
+      amountCents,
+      rowNumber,
+    });
+  }
+
+  return {
+    format,
+    transactions: parsed,
+  };
+};
