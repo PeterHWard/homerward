@@ -22,6 +22,20 @@ import {
   getDefaultExpensesDateRange,
   parseExpensesReportQuery,
 } from "./expenses.js";
+import {
+  buildDefaultIncomeSources,
+  generateQuarterKeys,
+  normalizeHorizonYears,
+  normalizeLookbackMonths,
+  type ProjectionConfig,
+  type ProjectionIncomeSourceConfig,
+  type ProjectionOneOff,
+} from "./projections.js";
+import {
+  renderProjectionsPage,
+  renderProjectionsWorkspace,
+  renderSaveProjectionModal,
+} from "./projections-views.js";
 import { RelayImportService } from "./relay.js";
 import {
   renderRelayImportModal,
@@ -82,6 +96,100 @@ const parsePositiveInt = (raw: string | undefined): number | null => {
   if (!raw) return null;
   const n = Number.parseInt(raw, 10);
   return Number.isInteger(n) && n > 0 ? n : null;
+};
+
+const parseNonNegativeCents = (raw: string | null): number => {
+  if (!raw) return 0;
+  const n = Number.parseFloat(raw.replace(/[$,\s]/g, ""));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(n * 100);
+};
+
+const parseFiniteNumber = (raw: string | null, fallback: number): number => {
+  if (!raw) return fallback;
+  const n = Number.parseFloat(raw);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+const parseProjectionConfigFromForm = (
+  form: URLSearchParams,
+): ProjectionConfig => {
+  const savedProjectionId = parsePositiveInt(
+    form.get("savedProjectionId") ?? undefined,
+  );
+  const savedProjectionName = (form.get("savedProjectionName") ?? "").trim() || null;
+  const horizonYears = normalizeHorizonYears(
+    Number.parseInt(form.get("horizonYears") ?? "1", 10),
+  );
+  const lookbackMonths = normalizeLookbackMonths(
+    Number.parseInt(form.get("lookbackMonths") ?? "12", 10),
+  );
+  const inflationPercent = parseFiniteNumber(form.get("inflationPercent"), 3.0);
+  const quarterlyExpenseCents = parseNonNegativeCents(
+    form.get("quarterlyExpenseDollars"),
+  );
+
+  const sourceCount = Math.max(
+    0,
+    Math.min(100, Number.parseInt(form.get("sourceCount") ?? "0", 10) || 0),
+  );
+  const incomeSources: ProjectionIncomeSourceConfig[] = [];
+  for (let i = 0; i < sourceCount; i += 1) {
+    const id = form.get(`source_${i}_id`) ?? `source:${i}`;
+    const userId = Number.parseInt(form.get(`source_${i}_userId`) ?? "0", 10) || 0;
+    const userLabel = form.get(`source_${i}_userLabel`) ?? "User";
+    const label = form.get(`source_${i}_label`) ?? "Combined";
+    const selected = form.get(`source_${i}_selected`) === "1";
+    const quarterlyIncomeCents = parseNonNegativeCents(
+      form.get(`source_${i}_income`),
+    );
+    const annualIncreasePercent = parseFiniteNumber(
+      form.get(`source_${i}_increase`),
+      0,
+    );
+    incomeSources.push({
+      id,
+      userId,
+      userLabel,
+      sourceType: "combined",
+      label,
+      selected,
+      quarterlyIncomeCents,
+      annualIncreasePercent,
+    });
+  }
+
+  const oneOffCount = Math.max(
+    0,
+    Math.min(200, Number.parseInt(form.get("oneOffCount") ?? "0", 10) || 0),
+  );
+  const oneOffs: ProjectionOneOff[] = [];
+  for (let i = 0; i < oneOffCount; i += 1) {
+    const id = form.get(`oneoff_${i}_id`) ?? `oo-${i}`;
+    const label = (form.get(`oneoff_${i}_label`) ?? "").trim();
+    const kind =
+      form.get(`oneoff_${i}_kind`) === "windfall" ? "windfall" : "expense";
+    const quarterKey = form.get(`oneoff_${i}_quarter`) ?? "";
+    const amountCents = parseNonNegativeCents(form.get(`oneoff_${i}_amount`));
+    oneOffs.push({
+      id,
+      label,
+      kind,
+      quarterKey,
+      amountCents,
+    });
+  }
+
+  return {
+    savedProjectionId,
+    savedProjectionName,
+    horizonYears,
+    lookbackMonths,
+    inflationPercent,
+    quarterlyExpenseCents,
+    incomeSources,
+    oneOffs,
+  };
 };
 
 const formatErrorMessage = (err: unknown): string =>
@@ -3730,6 +3838,260 @@ export const financeRoutes: ReadonlyArray<
             renderDiagnoseWorkspace({
               diagnosis: refreshed,
               notice: "Swapped same-date transaction order.",
+            }),
+          );
+        });
+      }),
+  },
+
+  // --- Financial Projections ---
+  {
+    method: "GET",
+    pattern: "/finance/projections",
+    handler: ({ res, url, user }) =>
+      Effect.gen(function* () {
+        if (!user) {
+          yield* sendRedirect(res, "/login", 303);
+          return;
+        }
+        const savedId = parsePositiveInt(
+          url.searchParams.get("id") ?? undefined,
+        );
+        const service = yield* FinanceService;
+        const ws = yield* service.getProjectionWorkspace({
+          currentUserId: user.id,
+          savedProjectionId: savedId,
+        });
+        const notice = url.searchParams.get("notice") ?? undefined;
+        yield* sendHtml(
+          res,
+          200,
+          renderProjectionsPage({
+            user,
+            result: ws.result,
+            savedProjections: ws.savedProjections,
+            notice,
+          }),
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/projections/calculate",
+    handler: ({ req, res, url, user }) =>
+      Effect.gen(function* () {
+        if (!user) {
+          yield* sendText(res, 401, "text/plain; charset=utf-8", "Unauthorized");
+          return;
+        }
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const service = yield* FinanceService;
+        let config = parseProjectionConfigFromForm(form);
+
+        const setHorizonParam = url.searchParams.get("setHorizon");
+        if (setHorizonParam) {
+          config = {
+            ...config,
+            horizonYears: normalizeHorizonYears(
+              Number.parseInt(setHorizonParam, 10),
+            ),
+          };
+        }
+
+        if (url.searchParams.get("refreshBaseline") === "1") {
+          const { baseline, users } = yield* service.getProjectionBaseline(
+            config.lookbackMonths,
+          );
+          const refreshedSources = buildDefaultIncomeSources({
+            users,
+            currentUserId: user.id,
+            derivedQuarterlyIncomeCents: baseline.derivedQuarterlyIncomeCents,
+          }).map((def) => {
+            const existing = config.incomeSources.find((s) => s.id === def.id);
+            return existing
+              ? {
+                  ...def,
+                  selected: existing.selected,
+                  annualIncreasePercent: existing.annualIncreasePercent,
+                  quarterlyIncomeCents:
+                    existing.selected && def.userId === user.id
+                      ? baseline.derivedQuarterlyIncomeCents
+                      : existing.quarterlyIncomeCents,
+                }
+              : def;
+          });
+          config = {
+            ...config,
+            quarterlyExpenseCents: baseline.derivedQuarterlyExpenseCents,
+            incomeSources: refreshedSources,
+          };
+        }
+
+        if (url.searchParams.get("addOneOff") === "1") {
+          const quarters = generateQuarterKeys(config.horizonYears);
+          const newOneOff: ProjectionOneOff = {
+            id: `oo-${Date.now()}-${config.oneOffs.length}`,
+            label: "",
+            kind: "expense",
+            quarterKey: quarters[0]?.quarterKey ?? "2027-Q1",
+            amountCents: 0,
+          };
+          config = {
+            ...config,
+            oneOffs: [...config.oneOffs, newOneOff],
+          };
+        }
+
+        const removeIdxRaw = url.searchParams.get("removeOneOff");
+        if (removeIdxRaw !== null) {
+          const removeIdx = Number.parseInt(removeIdxRaw, 10);
+          if (Number.isInteger(removeIdx) && removeIdx >= 0) {
+            config = {
+              ...config,
+              oneOffs: config.oneOffs.filter((_, i) => i !== removeIdx),
+            };
+          }
+        }
+
+        const [result, ws] = yield* Effect.all([
+          service.computeProjection(config),
+          service.getProjectionWorkspace({ currentUserId: user.id }),
+        ]);
+
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(
+            renderProjectionsWorkspace({
+              result,
+              savedProjections: ws.savedProjections,
+            }),
+          );
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/projections/modal/save",
+    handler: ({ req, res, user }) =>
+      Effect.gen(function* () {
+        if (!user) {
+          yield* sendText(res, 401, "text/plain; charset=utf-8", "Unauthorized");
+          return;
+        }
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const config = parseProjectionConfigFromForm(form);
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(renderSaveProjectionModal({ config }));
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/projections/save",
+    handler: ({ req, res, user }) =>
+      Effect.gen(function* () {
+        if (!user) {
+          yield* sendText(res, 401, "text/plain; charset=utf-8", "Unauthorized");
+          return;
+        }
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const rawConfigJson = form.get("configJson") ?? "{}";
+        let config: ProjectionConfig;
+        try {
+          config = JSON.parse(rawConfigJson) as ProjectionConfig;
+        } catch {
+          config = parseProjectionConfigFromForm(form);
+        }
+        const saveMode =
+          form.get("saveMode") === "update" ? "update" : "create";
+        const existingId = parsePositiveInt(
+          form.get("existingId") ?? undefined,
+        );
+        const name = (form.get("name") ?? "").trim();
+
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .saveProjection({
+            mode: saveMode,
+            existingId,
+            userId: user.id,
+            name,
+            horizonYears: config.horizonYears,
+            lookbackMonths: config.lookbackMonths,
+            inflationPercent: config.inflationPercent,
+            quarterlyExpenseCents: config.quarterlyExpenseCents,
+            incomeSources: config.incomeSources,
+            oneOffs: config.oneOffs,
+          })
+          .pipe(Effect.either);
+
+        if (outcome._tag === "Left") {
+          yield* streamSse(req, res, (sse) => {
+            sse.patchElements(
+              renderSaveProjectionModal({
+                config,
+                error: formatErrorMessage(outcome.left),
+              }),
+            );
+          });
+          return;
+        }
+
+        const saved = outcome.right;
+        const ws = yield* service.getProjectionWorkspace({
+          currentUserId: user.id,
+          savedProjectionId: saved.id,
+        });
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(renderEmptyFinanceModal());
+          sse.patchElements(
+            renderProjectionsWorkspace({
+              result: ws.result,
+              savedProjections: ws.savedProjections,
+              notice:
+                saveMode === "update"
+                  ? `Updated projection "${saved.name}".`
+                  : `Saved new projection "${saved.name}".`,
+            }),
+          );
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/projections/:id/delete",
+    handler: ({ req, res, params, user }) =>
+      Effect.gen(function* () {
+        if (!user) {
+          yield* sendText(res, 401, "text/plain; charset=utf-8", "Unauthorized");
+          return;
+        }
+        const id = parsePositiveInt(params.id);
+        if (!id) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Projection not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        yield* service.deleteSavedProjection(id);
+        const ws = yield* service.getProjectionWorkspace({
+          currentUserId: user.id,
+        });
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(
+            renderProjectionsWorkspace({
+              result: ws.result,
+              savedProjections: ws.savedProjections,
+              notice: "Saved projection deleted.",
             }),
           );
         });

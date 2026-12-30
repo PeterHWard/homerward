@@ -78,6 +78,21 @@ import {
   isSuspectedBankSelfTransferText,
   type WeeklyExpensesVsBalanceSeries,
 } from "./expenses.js";
+import {
+  buildDefaultIncomeSources,
+  computeQuarterlyProjection,
+  deriveLookbackBaseline,
+  type LookbackBaseline,
+  normalizeHorizonYears,
+  normalizeLookbackMonths,
+  type ProjectionConfig,
+  type ProjectionHorizonYears,
+  type ProjectionIncomeSourceConfig,
+  type ProjectionOneOff,
+  type ProjectionResult,
+  type ProjectionUserOption,
+  type SavedProjectionRecord,
+} from "./projections.js";
 import { FinanceRepository } from "./repository.js";
 
 export interface AccountDetailData {
@@ -440,6 +455,50 @@ export interface FinanceServiceApi {
     readonly firstTransactionId: number;
     readonly secondTransactionId: number;
   }) => Effect.Effect<boolean, FinanceError>;
+
+  // --- Financial Projections ---
+  readonly getProjectionWorkspace: (params: {
+    readonly currentUserId: number;
+    readonly savedProjectionId?: number | null;
+    readonly lookbackMonths?: number;
+    readonly now?: Date;
+  }) => Effect.Effect<
+    {
+      readonly result: ProjectionResult;
+      readonly savedProjections: ReadonlyArray<SavedProjectionRecord>;
+      readonly users: ReadonlyArray<ProjectionUserOption>;
+    },
+    FinanceError
+  >;
+  readonly getProjectionBaseline: (
+    lookbackMonths: number,
+    now?: Date,
+  ) => Effect.Effect<
+    {
+      readonly baseline: LookbackBaseline;
+      readonly users: ReadonlyArray<ProjectionUserOption>;
+    },
+    FinanceError
+  >;
+  readonly computeProjection: (
+    config: ProjectionConfig,
+    now?: Date,
+  ) => Effect.Effect<ProjectionResult, FinanceError>;
+  readonly saveProjection: (params: {
+    readonly mode: "create" | "update";
+    readonly existingId: number | null;
+    readonly userId: number;
+    readonly name: string;
+    readonly horizonYears: ProjectionHorizonYears;
+    readonly lookbackMonths: number;
+    readonly inflationPercent: number;
+    readonly quarterlyExpenseCents: number;
+    readonly incomeSources: ReadonlyArray<ProjectionIncomeSourceConfig>;
+    readonly oneOffs: ReadonlyArray<ProjectionOneOff>;
+  }) => Effect.Effect<SavedProjectionRecord, FinanceError>;
+  readonly deleteSavedProjection: (
+    id: number,
+  ) => Effect.Effect<boolean, FinanceError>;
 }
 
 export class FinanceService extends Context.Tag("FinanceService")<
@@ -4329,6 +4388,204 @@ export const FinanceServiceLive = Layer.effect(
 
       swapTransactionSortOrder: (params) =>
         repo.swapTransactionSortOrder(params),
+
+      getProjectionBaseline: (lookbackMonths, now = new Date()) =>
+        Effect.gen(function* () {
+          const [
+            accounts,
+            creditCards,
+            bankTxns,
+            ccTxns,
+            selfTransfers,
+            users,
+          ] = yield* Effect.all([
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listSelfTransfers(),
+            repo.listActiveUsers(),
+          ]);
+
+          const startingNetBalanceCents =
+            accounts.reduce((s, a) => s + a.currentBalanceCents, 0) -
+            creditCards.reduce((s, c) => s + c.currentBalanceCents, 0);
+
+          const baseline = deriveLookbackBaseline({
+            lookbackMonths: normalizeLookbackMonths(lookbackMonths),
+            bankTransactions: bankTxns,
+            creditCardTransactions: ccTxns,
+            creditCards,
+            selfTransfers,
+            startingNetBalanceCents,
+            now,
+          });
+
+          return { baseline, users };
+        }),
+
+      getProjectionWorkspace: ({
+        currentUserId,
+        savedProjectionId,
+        lookbackMonths,
+        now = new Date(),
+      }) =>
+        Effect.gen(function* () {
+          const [
+            accounts,
+            creditCards,
+            bankTxns,
+            ccTxns,
+            selfTransfers,
+            users,
+            savedProjections,
+          ] = yield* Effect.all([
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listSelfTransfers(),
+            repo.listActiveUsers(),
+            repo.listSavedProjections(currentUserId),
+          ]);
+
+          const saved =
+            savedProjectionId != null
+              ? (savedProjections.find((p) => p.id === savedProjectionId) ??
+                (yield* repo.getSavedProjectionById(savedProjectionId)))
+              : null;
+
+          const effectiveLookback = normalizeLookbackMonths(
+            lookbackMonths ?? saved?.lookbackMonths ?? 12,
+          );
+          const startingNetBalanceCents =
+            accounts.reduce((s, a) => s + a.currentBalanceCents, 0) -
+            creditCards.reduce((s, c) => s + c.currentBalanceCents, 0);
+
+          const baseline = deriveLookbackBaseline({
+            lookbackMonths: effectiveLookback,
+            bankTransactions: bankTxns,
+            creditCardTransactions: ccTxns,
+            creditCards,
+            selfTransfers,
+            startingNetBalanceCents,
+            now,
+          });
+
+          const defaultSources = buildDefaultIncomeSources({
+            users,
+            currentUserId,
+            derivedQuarterlyIncomeCents: baseline.derivedQuarterlyIncomeCents,
+          });
+
+          const mergedSources: ProjectionIncomeSourceConfig[] = saved
+            ? defaultSources.map((def) => {
+                const match = saved.incomeSources.find(
+                  (s) => s.id === def.id || (s.userId === def.userId && s.sourceType === def.sourceType),
+                );
+                return match
+                  ? {
+                      ...def,
+                      selected: Boolean(match.selected),
+                      quarterlyIncomeCents: Number(match.quarterlyIncomeCents ?? 0),
+                      annualIncreasePercent: Number(match.annualIncreasePercent ?? 0),
+                    }
+                  : def;
+              })
+            : [...defaultSources];
+
+          const config: ProjectionConfig = saved
+            ? {
+                savedProjectionId: saved.id,
+                savedProjectionName: saved.name,
+                horizonYears: saved.horizonYears,
+                lookbackMonths: effectiveLookback,
+                inflationPercent: saved.inflationPercent,
+                quarterlyExpenseCents: saved.quarterlyExpenseCents,
+                incomeSources: mergedSources,
+                oneOffs: saved.oneOffs,
+              }
+            : {
+                savedProjectionId: null,
+                savedProjectionName: null,
+                horizonYears: 1,
+                lookbackMonths: effectiveLookback,
+                inflationPercent: 3.0,
+                quarterlyExpenseCents: baseline.derivedQuarterlyExpenseCents,
+                incomeSources: mergedSources,
+                oneOffs: [],
+              };
+
+          const result = computeQuarterlyProjection({ config, baseline, now });
+          return { result, savedProjections, users };
+        }),
+
+      computeProjection: (config, now = new Date()) =>
+        Effect.gen(function* () {
+          const [accounts, creditCards, bankTxns, ccTxns, selfTransfers] =
+            yield* Effect.all([
+              repo.listAccountSummaries(),
+              repo.listCreditCardSummaries(),
+              repo.listAllBankTransactions(),
+              repo.listAllCreditCardTransactions(),
+              repo.listSelfTransfers(),
+            ]);
+
+          const startingNetBalanceCents =
+            accounts.reduce((s, a) => s + a.currentBalanceCents, 0) -
+            creditCards.reduce((s, c) => s + c.currentBalanceCents, 0);
+
+          const baseline = deriveLookbackBaseline({
+            lookbackMonths: normalizeLookbackMonths(config.lookbackMonths),
+            bankTransactions: bankTxns,
+            creditCardTransactions: ccTxns,
+            creditCards,
+            selfTransfers,
+            startingNetBalanceCents,
+            now,
+          });
+
+          return computeQuarterlyProjection({ config, baseline, now });
+        }),
+
+      saveProjection: (params) =>
+        Effect.gen(function* () {
+          const trimmedName = params.name.trim();
+          if (!trimmedName) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message: "Projection name is required.",
+              }),
+            );
+          }
+          const payload = {
+            name: trimmedName,
+            horizonYears: normalizeHorizonYears(params.horizonYears),
+            lookbackMonths: normalizeLookbackMonths(params.lookbackMonths),
+            inflationPercent: Number.isFinite(params.inflationPercent)
+              ? params.inflationPercent
+              : 0,
+            quarterlyExpenseCents: Math.max(
+              0,
+              Math.round(params.quarterlyExpenseCents),
+            ),
+            incomeSources: params.incomeSources,
+            oneOffs: params.oneOffs,
+          };
+
+          if (params.mode === "update" && params.existingId !== null) {
+            return yield* repo.updateSavedProjection(
+              params.existingId,
+              payload,
+            );
+          }
+          return yield* repo.createSavedProjection({
+            userId: params.userId,
+            ...payload,
+          });
+        }),
+
+      deleteSavedProjection: (id) => repo.deleteSavedProjection(id),
     } satisfies FinanceServiceApi;
   }),
 );

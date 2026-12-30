@@ -7,6 +7,15 @@ import {
   type SqlQueryExecutor,
 } from "../../db.js";
 import {
+  normalizeHorizonYears,
+  normalizeLookbackMonths,
+  type ProjectionHorizonYears,
+  type ProjectionIncomeSourceConfig,
+  type ProjectionOneOff,
+  type ProjectionUserOption,
+  type SavedProjectionRecord,
+} from "./projections.js";
+import {
   type AccountSummary,
   type AccountType,
   type AdjustmentTransactionRecord,
@@ -453,6 +462,44 @@ export interface FinanceRepositoryApi {
     readonly firstTransactionId: number;
     readonly secondTransactionId: number;
   }) => Effect.Effect<boolean, FinanceRepositoryError>;
+  readonly listActiveUsers: () => Effect.Effect<
+    ReadonlyArray<ProjectionUserOption>,
+    FinanceRepositoryError
+  >;
+  readonly listSavedProjections: (
+    userId: number,
+  ) => Effect.Effect<ReadonlyArray<SavedProjectionRecord>, FinanceRepositoryError>;
+  readonly getSavedProjectionById: (
+    id: number,
+  ) => Effect.Effect<SavedProjectionRecord | null, FinanceRepositoryError>;
+  readonly createSavedProjection: (params: {
+    readonly userId: number;
+    readonly name: string;
+    readonly horizonYears: ProjectionHorizonYears;
+    readonly lookbackMonths: number;
+    readonly inflationPercent: number;
+    readonly quarterlyExpenseCents: number;
+    readonly incomeSources: ReadonlyArray<ProjectionIncomeSourceConfig>;
+    readonly oneOffs: ReadonlyArray<ProjectionOneOff>;
+  }) => Effect.Effect<SavedProjectionRecord, FinanceRepositoryError>;
+  readonly updateSavedProjection: (
+    id: number,
+    params: {
+      readonly name: string;
+      readonly horizonYears: ProjectionHorizonYears;
+      readonly lookbackMonths: number;
+      readonly inflationPercent: number;
+      readonly quarterlyExpenseCents: number;
+      readonly incomeSources: ReadonlyArray<ProjectionIncomeSourceConfig>;
+      readonly oneOffs: ReadonlyArray<ProjectionOneOff>;
+    },
+  ) => Effect.Effect<
+    SavedProjectionRecord,
+    FinanceNotFoundError | FinanceRepositoryError
+  >;
+  readonly deleteSavedProjection: (
+    id: number,
+  ) => Effect.Effect<boolean, FinanceRepositoryError>;
 }
 
 export class FinanceRepository extends Context.Tag("FinanceRepository")<
@@ -1298,6 +1345,52 @@ export const recomputeCreditCardBalances = async (
       );
     }
   }
+};
+
+interface SavedProjectionDbRow {
+  readonly id: number;
+  readonly user_id: number;
+  readonly name: string;
+  readonly horizon_years: number;
+  readonly lookback_months: number;
+  readonly inflation_percent: number;
+  readonly quarterly_expense_cents: number;
+  readonly income_sources_json: string;
+  readonly one_offs_json: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const mapSavedProjectionRow = (
+  row: SavedProjectionDbRow,
+): SavedProjectionRecord => {
+  let incomeSources: ProjectionIncomeSourceConfig[] = [];
+  let oneOffs: ProjectionOneOff[] = [];
+  try {
+    const parsed = JSON.parse(row.income_sources_json);
+    if (Array.isArray(parsed)) incomeSources = parsed;
+  } catch {
+    incomeSources = [];
+  }
+  try {
+    const parsed = JSON.parse(row.one_offs_json);
+    if (Array.isArray(parsed)) oneOffs = parsed;
+  } catch {
+    oneOffs = [];
+  }
+  return {
+    id: Number(row.id),
+    userId: Number(row.user_id),
+    name: row.name,
+    horizonYears: normalizeHorizonYears(Number(row.horizon_years)),
+    lookbackMonths: normalizeLookbackMonths(Number(row.lookback_months)),
+    inflationPercent: Number(row.inflation_percent ?? 0),
+    quarterlyExpenseCents: Number(row.quarterly_expense_cents ?? 0),
+    incomeSources,
+    oneOffs,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 };
 
 export const makeFinanceRepository = (db: SqlClient): FinanceRepositoryApi => {
@@ -3955,6 +4048,188 @@ export const makeFinanceRepository = (db: SqlClient): FinanceRepositoryApi => {
         catch: (cause) =>
           new FinanceRepositoryError({
             message: "Failed to swap transaction sort order",
+            cause,
+          }),
+      }),
+
+    listActiveUsers: () =>
+      Effect.tryPromise({
+        try: async () => {
+          const rows = await db.query<{
+            readonly id: number;
+            readonly email: string;
+            readonly first_name: string;
+            readonly last_name: string;
+          }>(
+            `SELECT id, email, first_name, last_name
+             FROM users
+             WHERE is_active = 1
+             ORDER BY id ASC`,
+          );
+          return rows.map((r) => {
+            const fullName = `${r.first_name ?? ""} ${r.last_name ?? ""}`.trim();
+            return {
+              id: Number(r.id),
+              label: fullName || r.email,
+            };
+          });
+        },
+        catch: (cause) =>
+          new FinanceRepositoryError({
+            message: "Failed to load active users",
+            cause,
+          }),
+      }),
+
+    listSavedProjections: (userId) =>
+      Effect.tryPromise({
+        try: async () => {
+          const rows = await db.query<SavedProjectionDbRow>(
+            `SELECT
+               id, user_id, name, horizon_years, lookback_months,
+               inflation_percent, quarterly_expense_cents,
+               income_sources_json, one_offs_json, created_at, updated_at
+             FROM saved_projections
+             WHERE user_id = ?
+             ORDER BY updated_at DESC, id DESC`,
+            [userId],
+          );
+          return rows.map(mapSavedProjectionRow);
+        },
+        catch: (cause) =>
+          new FinanceRepositoryError({
+            message: "Failed to list saved projections",
+            cause,
+          }),
+      }),
+
+    getSavedProjectionById: (id) =>
+      Effect.tryPromise({
+        try: async () => {
+          const row = await db.queryOne<SavedProjectionDbRow>(
+            `SELECT
+               id, user_id, name, horizon_years, lookback_months,
+               inflation_percent, quarterly_expense_cents,
+               income_sources_json, one_offs_json, created_at, updated_at
+             FROM saved_projections
+             WHERE id = ?`,
+            [id],
+          );
+          return row ? mapSavedProjectionRow(row) : null;
+        },
+        catch: (cause) =>
+          new FinanceRepositoryError({
+            message: `Failed to load saved projection #${id}`,
+            cause,
+          }),
+      }),
+
+    createSavedProjection: (params) =>
+      Effect.tryPromise({
+        try: async () => {
+          const now = new Date().toISOString();
+          const res = await db.execute(
+            `INSERT INTO saved_projections (
+               user_id, name, horizon_years, lookback_months,
+               inflation_percent, quarterly_expense_cents,
+               income_sources_json, one_offs_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              params.userId,
+              params.name,
+              params.horizonYears,
+              params.lookbackMonths,
+              params.inflationPercent,
+              params.quarterlyExpenseCents,
+              JSON.stringify(params.incomeSources),
+              JSON.stringify(params.oneOffs),
+              now,
+              now,
+            ],
+          );
+          const row = await db.queryOne<SavedProjectionDbRow>(
+            `SELECT
+               id, user_id, name, horizon_years, lookback_months,
+               inflation_percent, quarterly_expense_cents,
+               income_sources_json, one_offs_json, created_at, updated_at
+             FROM saved_projections
+             WHERE id = ?`,
+            [res.lastInsertRowid],
+          );
+          if (!row) {
+            throw new Error("Created saved projection could not be reloaded");
+          }
+          return mapSavedProjectionRow(row);
+        },
+        catch: (cause) =>
+          new FinanceRepositoryError({
+            message: "Failed to save projection",
+            cause,
+          }),
+      }),
+
+    updateSavedProjection: (id, params) =>
+      Effect.tryPromise({
+        try: async () => {
+          const now = new Date().toISOString();
+          const res = await db.execute(
+            `UPDATE saved_projections
+             SET name = ?, horizon_years = ?, lookback_months = ?,
+                 inflation_percent = ?, quarterly_expense_cents = ?,
+                 income_sources_json = ?, one_offs_json = ?, updated_at = ?
+             WHERE id = ?`,
+            [
+              params.name,
+              params.horizonYears,
+              params.lookbackMonths,
+              params.inflationPercent,
+              params.quarterlyExpenseCents,
+              JSON.stringify(params.incomeSources),
+              JSON.stringify(params.oneOffs),
+              now,
+              id,
+            ],
+          );
+          if (res.changes === 0) {
+            throw new FinanceNotFoundError({
+              message: `Saved projection #${id} not found.`,
+            });
+          }
+          const row = await db.queryOne<SavedProjectionDbRow>(
+            `SELECT
+               id, user_id, name, horizon_years, lookback_months,
+               inflation_percent, quarterly_expense_cents,
+               income_sources_json, one_offs_json, created_at, updated_at
+             FROM saved_projections
+             WHERE id = ?`,
+            [id],
+          );
+          if (!row) {
+            throw new Error("Updated saved projection could not be reloaded");
+          }
+          return mapSavedProjectionRow(row);
+        },
+        catch: (cause) =>
+          cause instanceof FinanceNotFoundError
+            ? cause
+            : new FinanceRepositoryError({
+                message: `Failed to update saved projection #${id}`,
+                cause,
+              }),
+      }),
+
+    deleteSavedProjection: (id) =>
+      Effect.tryPromise({
+        try: async () => {
+          const res = await db.execute(
+            "DELETE FROM saved_projections WHERE id = ?",
+            [id],
+          );
+          return res.changes > 0;
+        },
+        catch: (cause) =>
+          new FinanceRepositoryError({
+            message: `Failed to delete saved projection #${id}`,
             cause,
           }),
       }),

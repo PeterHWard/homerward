@@ -5,6 +5,7 @@ export type NavKey =
   | "dashboard"
   | "transactions"
   | "expenses"
+  | "projections"
   | "repair"
   | "admin";
 
@@ -60,6 +61,10 @@ export const renderLayout = ({
             class="nav-link${activeNav === "expenses" ? " active fw-semibold" : ""}"
             href="/finance/expenses"
           >Expenses Report</a>
+          <a
+            class="nav-link${activeNav === "projections" ? " active fw-semibold" : ""}"
+            href="/finance/projections"
+          >Projections</a>
           <a
             class="nav-link${activeNav === "repair" ? " active fw-semibold" : ""}"
             href="/finance/repair"

@@ -99,6 +99,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_adjustment_transactions_initial
   ON adjustment_transactions (account_type, account_id)
   WHERE is_initial = 1;
 
+CREATE TABLE IF NOT EXISTS saved_projections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  horizon_years INTEGER NOT NULL DEFAULT 1 CHECK (horizon_years IN (1, 5, 10)),
+  lookback_months INTEGER NOT NULL DEFAULT 12,
+  inflation_percent REAL NOT NULL DEFAULT 3.0,
+  quarterly_expense_cents INTEGER NOT NULL DEFAULT 0,
+  income_sources_json TEXT NOT NULL DEFAULT '[]',
+  one_offs_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_saved_projections_user
+  ON saved_projections (user_id, updated_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_self_transfers_from ON self_transfers (from_transaction_id);
 CREATE INDEX IF NOT EXISTS idx_self_transfers_to ON self_transfers (to_transaction_id);
 
