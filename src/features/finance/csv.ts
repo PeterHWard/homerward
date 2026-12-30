@@ -440,3 +440,173 @@ export const parseCreditCardCsv = (
     transactions: parsed,
   };
 };
+
+export interface ParsedSofiRelayRow {
+  readonly date: string;
+  readonly postedDate: string | null;
+  readonly status: string;
+  readonly accountName: string;
+  readonly description: string;
+  readonly primaryCategory: string | null;
+  readonly detailedCategory: string | null;
+  readonly amountCents: number; // Raw Relay sign: negative = outflow/expense, positive = inflow/payment
+  readonly rowNumber: number;
+}
+
+export interface ParseSofiRelayCsvResult {
+  readonly transactions: ReadonlyArray<ParsedSofiRelayRow>;
+  readonly skippedPendingCount: number;
+  readonly skippedOtherStatusCount: number;
+}
+
+const SOFI_RELAY_HEADERS = [
+  "authorized date",
+  "posted date",
+  "status",
+  "account name",
+  "description",
+  "primary category",
+  "detailed category",
+  "amount",
+] as const;
+
+export const isSofiRelayCsvHeader = (
+  headerRow: ReadonlyArray<string>,
+): boolean => {
+  const normalized = headerRow.map(normalizeHeader);
+  return (
+    normalized.length === SOFI_RELAY_HEADERS.length &&
+    SOFI_RELAY_HEADERS.every((expected, idx) => normalized[idx] === expected)
+  );
+};
+
+/**
+ * Extracts trailing last-4 digits from a Relay Account Name such as:
+ *   "Venture ***2699" -> "2699"
+ *   "Checking ••••4063" -> "4063"
+ *   "Chase Savings - 1234" -> "1234"
+ */
+export const extractLastFourFromAccountName = (
+  accountName: string,
+): string | null => {
+  const trimmed = accountName.trim();
+  const maskedMatch = /(?:\*{2,}|•{2,}|x{2,}|-|\s|^)(\d{4})\s*$/i.exec(
+    trimmed,
+  );
+  if (maskedMatch) return maskedMatch[1]!;
+  const anyTrailing = /(\d{4})\s*$/.exec(trimmed);
+  return anyTrailing ? anyTrailing[1]! : null;
+};
+
+export const parseSofiRelayCsv = (
+  csvText: string,
+  options?: ParseCsvOptions,
+): ParseSofiRelayCsvResult => {
+  const records = parseCsvRecords(csvText);
+  if (records.length === 0) {
+    throw new CsvParseError("CSV file is empty.");
+  }
+
+  const headerRow = records[0]!;
+  if (!isSofiRelayCsvHeader(headerRow)) {
+    throw new CsvParseError(
+      'Unsupported SoFi Relay CSV header. Expected: "Authorized Date,Posted Date,Status,Account Name,Description,Primary Category,Detailed Category,Amount".',
+    );
+  }
+
+  if (records.length === 1) {
+    throw new CsvParseError(
+      "CSV file contains a header but no transaction rows.",
+    );
+  }
+
+  const includePending = options?.includePending === true;
+  const parsed: ParsedSofiRelayRow[] = [];
+  let skippedPendingCount = 0;
+  let skippedOtherStatusCount = 0;
+
+  for (let i = 1; i < records.length; i += 1) {
+    const row = records[i]!;
+    const rowNumber = i + 1;
+
+    if (row.length < SOFI_RELAY_HEADERS.length) {
+      throw new CsvParseError(
+        `Row ${rowNumber} has ${row.length} column(s); expected ${SOFI_RELAY_HEADERS.length}.`,
+      );
+    }
+
+    const rawAuthDate = (row[0] ?? "").trim();
+    const rawPostedDate = (row[1] ?? "").trim();
+    const status = (row[2] ?? "").trim();
+    const accountName = (row[3] ?? "").trim();
+    const description = (row[4] ?? "").trim();
+    const primaryCategory = (row[5] ?? "").trim() || null;
+    const detailedCategory = (row[6] ?? "").trim() || null;
+    const rawAmount = (row[7] ?? "").trim();
+
+    const normalizedStatus = status.toLowerCase();
+    if (normalizedStatus === "pending") {
+      if (!includePending) {
+        skippedPendingCount += 1;
+        continue;
+      }
+    } else if (
+      normalizedStatus === "cancelled" ||
+      normalizedStatus === "canceled" ||
+      normalizedStatus === "failed" ||
+      normalizedStatus === "declined" ||
+      normalizedStatus === "reversed"
+    ) {
+      skippedOtherStatusCount += 1;
+      continue;
+    }
+
+    if (!accountName) {
+      throw new CsvParseError(`Row ${rowNumber}: Account Name is required.`);
+    }
+
+    const dateSource = rawAuthDate || rawPostedDate;
+    const date = normalizeCsvDate(dateSource);
+    if (!date) {
+      throw new CsvParseError(
+        `Row ${rowNumber}: invalid Authorized/Posted Date "${dateSource}".`,
+      );
+    }
+
+    let postedDate: string | null = null;
+    if (rawPostedDate.length > 0) {
+      const normalizedPosted = normalizeCsvDate(rawPostedDate);
+      if (!normalizedPosted) {
+        throw new CsvParseError(
+          `Row ${rowNumber}: invalid Posted Date "${rawPostedDate}".`,
+        );
+      }
+      postedDate = normalizedPosted;
+    }
+
+    const amountCents = parseDollarsToCents(rawAmount);
+    if (amountCents === null) {
+      throw new CsvParseError(
+        `Row ${rowNumber}: invalid Amount "${rawAmount}".`,
+      );
+    }
+
+    parsed.push({
+      date,
+      postedDate,
+      status,
+      accountName,
+      description,
+      primaryCategory,
+      detailedCategory,
+      amountCents,
+      rowNumber,
+    });
+  }
+
+  return {
+    transactions: parsed,
+    skippedPendingCount,
+    skippedOtherStatusCount,
+  };
+};

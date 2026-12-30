@@ -11,6 +11,10 @@ import { AppDatabaseLive } from "./db.js";
 import { AuthRepositoryLive } from "./features/auth/repository.js";
 import { authRoutes } from "./features/auth/routes.js";
 import { AuthService, AuthServiceLive } from "./features/auth/service.js";
+import {
+  RelayImportService,
+  RelayImportServiceLive,
+} from "./features/finance/relay.js";
 import { FinanceRepositoryLive } from "./features/finance/repository.js";
 import { financeRoutes } from "./features/finance/routes.js";
 import {
@@ -24,7 +28,7 @@ import {
   type Route,
 } from "./http/router.js";
 
-type AppEnv = AppConfig | AuthService | FinanceService;
+type AppEnv = AppConfig | AuthService | FinanceService | RelayImportService;
 
 const PUBLIC_PATHS = new Set([
   "/login",
@@ -78,8 +82,16 @@ export const makeAppLayer = (
   const financeServiceLayer = FinanceServiceLive.pipe(
     Layer.provide(financeRepoLayer),
   );
+  const relayImportServiceLayer = RelayImportServiceLive.pipe(
+    Layer.provide(dbLayer),
+  );
 
-  return Layer.mergeAll(configLayer, authLayer, financeServiceLayer);
+  return Layer.mergeAll(
+    configLayer,
+    authLayer,
+    financeServiceLayer,
+    relayImportServiceLayer,
+  );
 };
 
 export const handleHttpRequest = (

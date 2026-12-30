@@ -108,6 +108,11 @@ Runs behind Caddy (managed in the sibling `../my-infra` repo at `my-infra/caddy/
 
 # Deploy app and also update/reload the shared Caddyfile via ../my-infra
 ./deployment/deploy-vps.sh --install-caddy
+
+# Pull a read-only snapshot of the VPS SQLite DB down to local dev (uni-directional: VPS -> dev only)
+npm run sync-dev
+# Or preview remote DB row counts first without modifying local dev:
+./deployment/sync-dev.sh --dry-run
 ```
 
 Provision a user on the VPS after first deploy:

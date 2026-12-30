@@ -5,12 +5,38 @@ export type AccountType = "checking" | "savings";
 export const STALE_THRESHOLD_DAYS = 7;
 export const STALE_THRESHOLD_MS = STALE_THRESHOLD_DAYS * 24 * 60 * 60 * 1000;
 
+export interface InstitutionRecord {
+  readonly id: number;
+  readonly name: string;
+  readonly loginUrl: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface InstitutionSummary extends InstitutionRecord {
+  readonly accountCount: number;
+  readonly creditCardCount: number;
+}
+
+export interface CreateInstitutionInput {
+  readonly name: string;
+  readonly loginUrl?: string;
+}
+
+export interface UpdateInstitutionInput {
+  readonly name: string;
+  readonly loginUrl?: string;
+}
+
 export interface AccountRecord {
   readonly id: number;
   readonly name: string;
+  readonly institutionId: number | null;
   readonly institutionName: string;
+  readonly institutionLoginUrl: string;
   readonly lastFour: string;
   readonly accountType: AccountType;
+  readonly openingBalanceCents: number;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -18,6 +44,7 @@ export interface AccountRecord {
 export interface AccountSummary extends AccountRecord {
   readonly currentBalanceCents: number;
   readonly lastTransactionAt: string | null;
+  readonly lastSyncedAt: string | null;
   readonly transactionCount: number;
 }
 
@@ -27,7 +54,9 @@ export interface AccountViewModel extends AccountSummary {
 }
 
 export interface BankCardGroup {
+  readonly institutionId: number | null;
   readonly institutionName: string;
+  readonly loginUrl: string;
   readonly accounts: ReadonlyArray<AccountViewModel>;
   readonly totalBalanceCents: number;
   readonly latestBalanceAt: string | null;
@@ -47,16 +76,41 @@ export interface DashboardSummary {
   readonly issuerCards: ReadonlyArray<IssuerCardGroup>;
 }
 
+export type BankTransactionType = "credit" | "payment" | "self-transfer";
+
+export interface SelfTransferRecord {
+  readonly id: number;
+  readonly fromTransactionId: number;
+  readonly toTransactionId: number;
+  readonly description: string;
+  readonly createdAt: string;
+}
+
+export interface SelfTransferCandidate {
+  readonly transactionId: number;
+  readonly sourceType: "bank" | "credit_card";
+  readonly sourceId: number;
+  readonly sourceName: string;
+  readonly date: string;
+  readonly amountCents: number;
+  readonly description: string;
+}
+
 export interface TransactionRecord {
   readonly id: number;
   readonly transactionId: number;
   readonly accountId: number;
   readonly occurredAt: string;
   readonly amountCents: number;
+  readonly balanceCents: number | null;
+  readonly sortOrder?: number;
   readonly description: string;
   readonly notes: string;
   readonly expensePrimaryCategory: string | null;
+  readonly transactionType: BankTransactionType;
   readonly isCreditCardPayment: boolean;
+  readonly datasource: string;
+  readonly institutionId: number | null;
   readonly importId: string | null;
   readonly createdAt: string;
 }
@@ -75,16 +129,16 @@ export interface TransactionWithRunningBalance extends TransactionRecord {
 
 export interface CreateAccountInput {
   readonly name: string;
-  readonly institutionName: string;
+  readonly institutionId?: number;
+  readonly institutionName?: string;
   readonly lastFour: string;
   readonly accountType: string;
-  readonly openingBalanceDollars?: string;
-  readonly openingBalanceAt?: string;
 }
 
 export interface UpdateAccountInput {
   readonly name: string;
-  readonly institutionName: string;
+  readonly institutionId?: number;
+  readonly institutionName?: string;
   readonly lastFour: string;
   readonly accountType: string;
 }
@@ -94,6 +148,7 @@ export interface CreateTransactionInput {
   readonly occurredAt: string;
   readonly amountDollars: string;
   readonly direction?: "credit" | "debit" | "signed";
+  readonly transactionType?: BankTransactionType;
   readonly description: string;
   readonly notes?: string;
   readonly expensePrimaryCategory?: string | null;
@@ -105,6 +160,7 @@ export interface ImportCsvInput {
   readonly filename?: string;
   readonly includePending?: boolean;
   readonly seedOpeningBalance?: boolean;
+  readonly isCurrent?: boolean;
 }
 
 export interface ImportCsvResult {
@@ -123,6 +179,7 @@ export interface StagedImportRecord {
   readonly accountId: number;
   readonly filename: string;
   readonly seedOpeningBalance: boolean;
+  readonly isCurrent: boolean;
   readonly skippedPendingCount: number;
   readonly skippedOtherStatusCount: number;
   readonly expectedBalanceCents: number | null;
@@ -140,14 +197,22 @@ export interface StagedImportRowRecord {
   readonly description: string;
   readonly notes: string;
   readonly expensePrimaryCategory: string | null;
+  readonly transactionType: BankTransactionType;
   readonly currentBalanceCents: number | null;
   readonly isSuspectedDuplicate: boolean;
+  readonly isSuspectedSelfTransfer: boolean;
+  readonly linkedTransactionId: number | null;
   readonly decision: StagingRowDecision;
 }
 
 export interface StagedDuplicateReviewItem {
   readonly row: StagedImportRowRecord;
   readonly matchingExisting: ReadonlyArray<TransactionRecord>;
+}
+
+export interface StagedSelfTransferReviewItem {
+  readonly row: StagedImportRowRecord;
+  readonly candidates: ReadonlyArray<SelfTransferCandidate>;
 }
 
 export interface ExistingBalanceWarning {
@@ -192,6 +257,7 @@ export interface StagedImportReviewData {
   readonly account: AccountViewModel;
   readonly rows: ReadonlyArray<StagedImportRowRecord>;
   readonly duplicates: ReadonlyArray<StagedDuplicateReviewItem>;
+  readonly selfTransfers: ReadonlyArray<StagedSelfTransferReviewItem>;
   readonly pendingDuplicateCount: number;
   readonly keptRowCount: number;
   readonly droppedRowCount: number;
@@ -203,8 +269,11 @@ export interface StagedImportReviewData {
 export interface CreditCardRecord {
   readonly id: number;
   readonly name: string;
+  readonly institutionId: number | null;
   readonly issuer: string;
+  readonly issuerLoginUrl: string;
   readonly lastFourDigits: string;
+  readonly openingBalanceCents: number;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -212,6 +281,7 @@ export interface CreditCardRecord {
 export interface CreditCardSummary extends CreditCardRecord {
   readonly currentBalanceCents: number;
   readonly lastTransactionAt: string | null;
+  readonly lastSyncedAt: string | null;
   readonly transactionCount: number;
 }
 
@@ -221,7 +291,9 @@ export interface CreditCardViewModel extends CreditCardSummary {
 }
 
 export interface IssuerCardGroup {
+  readonly institutionId: number | null;
   readonly issuer: string;
+  readonly loginUrl: string;
   readonly cards: ReadonlyArray<CreditCardViewModel>;
   readonly totalBalanceCents: number;
   readonly latestBalanceAt: string | null;
@@ -233,13 +305,93 @@ export interface CreditCardTransactionRecord {
   readonly creditCardId: number;
   readonly transactionId: number;
   readonly amountCents: number;
+  readonly balanceCents: number | null;
+  readonly sortOrder?: number;
   readonly expensePrimaryCategory: string | null;
   readonly description: string;
   readonly date: string;
   readonly postedDate: string | null;
+  readonly datasource: string;
+  readonly institutionId: number | null;
   readonly importId: string | null;
   readonly createdAt: string;
 }
+
+export interface AdjustmentTransactionRecord {
+  readonly id: number;
+  readonly transactionId: number;
+  readonly accountType: "bank" | "credit_card";
+  readonly accountId: number;
+  readonly occurredAt: string;
+  readonly isInitial: boolean;
+  readonly description: string;
+  readonly amountCents: number;
+  readonly balanceCents: number;
+  readonly sortOrder?: number;
+  readonly datasource: string;
+  readonly institutionId: number | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RepairTimelineEntry {
+  readonly kind: "bank" | "credit_card" | "adjustment";
+  readonly isInitial: boolean;
+  readonly id: number;
+  readonly transactionId: number;
+  readonly date: string; // YYYY-MM-DD
+  readonly sortOrder: number;
+  readonly description: string;
+  readonly amountCents: number;
+  readonly balanceCents: number | null;
+}
+
+export interface BalanceDiscrepancyPair {
+  readonly prev: RepairTimelineEntry;
+  readonly next: RepairTimelineEntry;
+  readonly expectedNextBalanceCents: number;
+  readonly actualNextBalanceCents: number;
+  readonly gapCents: number;
+  readonly sameDate: boolean;
+}
+
+export interface AccountRepairIssue {
+  readonly type: "unreconciled_balance";
+  readonly title: string;
+  readonly summary: string;
+  readonly deltaCents: number;
+  readonly discrepancyPairCount: number;
+}
+
+export interface AccountRepairCard {
+  readonly accountType: "bank" | "credit_card";
+  readonly accountId: number;
+  readonly name: string;
+  readonly institutionName: string;
+  readonly lastFour: string;
+  readonly currentBalanceCents: number;
+  readonly computedBalanceCents: number;
+  readonly latestStoredBalanceCents: number;
+  readonly deltaCents: number;
+  readonly transactionCount: number;
+  readonly issues: ReadonlyArray<AccountRepairIssue>;
+}
+
+export interface AccountDiagnosisResult {
+  readonly card: AccountRepairCard;
+  readonly timeline: ReadonlyArray<RepairTimelineEntry>;
+  readonly discrepancyPairs: ReadonlyArray<BalanceDiscrepancyPair>;
+}
+
+export const dayBeforeYmd = (dateStr: string): string => {
+  const ymd = dateStr.slice(0, 10);
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!match) return ymd;
+  const d = new Date(
+    Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) - 1),
+  );
+  return d.toISOString().slice(0, 10);
+};
 
 export interface CreditCardTransactionWithRunningBalance
   extends CreditCardTransactionRecord {
@@ -256,13 +408,15 @@ export interface CreditCardImportRecord {
 
 export interface CreateCreditCardInput {
   readonly name: string;
-  readonly issuer: string;
+  readonly institutionId?: number;
+  readonly issuer?: string;
   readonly lastFourDigits: string;
 }
 
 export interface UpdateCreditCardInput {
   readonly name: string;
-  readonly issuer: string;
+  readonly institutionId?: number;
+  readonly issuer?: string;
   readonly lastFourDigits: string;
 }
 
@@ -281,6 +435,7 @@ export interface ImportCreditCardCsvInput {
   readonly csvText: string;
   readonly filename?: string;
   readonly expectedBalanceDollars?: string;
+  readonly isCurrent?: boolean;
 }
 
 export interface ImportCreditCardCsvResult {
@@ -293,6 +448,7 @@ export interface StagedCreditCardImportRecord {
   readonly stagingId: string;
   readonly creditCardId: number;
   readonly filename: string;
+  readonly isCurrent: boolean;
   readonly expectedBalanceCents: number | null;
   readonly createdAt: string;
 }
@@ -309,12 +465,19 @@ export interface StagedCreditCardImportRowRecord {
   readonly description: string;
   readonly expensePrimaryCategory: string | null;
   readonly isSuspectedDuplicate: boolean;
+  readonly isSuspectedSelfTransfer: boolean;
+  readonly linkedTransactionId: number | null;
   readonly decision: StagingRowDecision;
 }
 
 export interface StagedCreditCardDuplicateReviewItem {
   readonly row: StagedCreditCardImportRowRecord;
   readonly matchingExisting: ReadonlyArray<CreditCardTransactionRecord>;
+}
+
+export interface StagedCreditCardSelfTransferReviewItem {
+  readonly row: StagedCreditCardImportRowRecord;
+  readonly candidates: ReadonlyArray<SelfTransferCandidate>;
 }
 
 export interface CreditCardBalanceValidationSummary {
@@ -332,6 +495,7 @@ export interface StagedCreditCardImportReviewData {
   readonly card: CreditCardViewModel;
   readonly rows: ReadonlyArray<StagedCreditCardImportRowRecord>;
   readonly duplicates: ReadonlyArray<StagedCreditCardDuplicateReviewItem>;
+  readonly selfTransfers: ReadonlyArray<StagedCreditCardSelfTransferReviewItem>;
   readonly pendingDuplicateCount: number;
   readonly keptRowCount: number;
   readonly droppedRowCount: number;
@@ -451,7 +615,10 @@ export const toAccountViewModel = (
   account: AccountSummary,
   now: Date = new Date(),
 ): AccountViewModel => {
-  const staleness = computeAccountStaleness(account.lastTransactionAt, now);
+  const staleness = computeAccountStaleness(
+    account.lastSyncedAt ?? account.lastTransactionAt,
+    now,
+  );
   return {
     ...account,
     isStale: staleness.isStale,
@@ -463,7 +630,10 @@ export const toCreditCardViewModel = (
   card: CreditCardSummary,
   now: Date = new Date(),
 ): CreditCardViewModel => {
-  const staleness = computeAccountStaleness(card.lastTransactionAt, now);
+  const staleness = computeAccountStaleness(
+    card.lastSyncedAt ?? card.lastTransactionAt,
+    now,
+  );
   return {
     ...card,
     isStale: staleness.isStale,
@@ -500,7 +670,9 @@ export const buildDashboardSummary = (
   const groupMap = new Map<
     string,
     {
+      institutionId: number | null;
       institutionName: string;
+      loginUrl: string;
       accounts: AccountViewModel[];
       totalBalanceCents: number;
       latestBalanceAt: string | null;
@@ -513,7 +685,9 @@ export const buildDashboardSummary = (
     let group = groupMap.get(key);
     if (!group) {
       group = {
+        institutionId: acc.institutionId,
         institutionName: acc.institutionName,
+        loginUrl: acc.institutionLoginUrl,
         accounts: [],
         totalBalanceCents: 0,
         latestBalanceAt: null,
@@ -526,13 +700,14 @@ export const buildDashboardSummary = (
     if (acc.isStale) {
       group.staleAccountCount += 1;
     }
-    if (acc.lastTransactionAt) {
+    const effectiveTimestamp = acc.lastSyncedAt ?? acc.lastTransactionAt;
+    if (effectiveTimestamp) {
       if (
         !group.latestBalanceAt ||
-        parseTimestampMs(acc.lastTransactionAt) >
+        parseTimestampMs(effectiveTimestamp) >
           parseTimestampMs(group.latestBalanceAt)
       ) {
-        group.latestBalanceAt = acc.lastTransactionAt;
+        group.latestBalanceAt = effectiveTimestamp;
       }
     }
   }
@@ -584,7 +759,9 @@ export const buildDashboardSummary = (
   const issuerMap = new Map<
     string,
     {
+      institutionId: number | null;
       issuer: string;
+      loginUrl: string;
       cards: CreditCardViewModel[];
       totalBalanceCents: number;
       latestBalanceAt: string | null;
@@ -597,7 +774,9 @@ export const buildDashboardSummary = (
     let group = issuerMap.get(key);
     if (!group) {
       group = {
+        institutionId: card.institutionId,
         issuer: card.issuer,
+        loginUrl: card.issuerLoginUrl,
         cards: [],
         totalBalanceCents: 0,
         latestBalanceAt: null,
@@ -610,13 +789,14 @@ export const buildDashboardSummary = (
     if (card.isStale) {
       group.staleCardCount += 1;
     }
-    if (card.lastTransactionAt) {
+    const effectiveTimestamp = card.lastSyncedAt ?? card.lastTransactionAt;
+    if (effectiveTimestamp) {
       if (
         !group.latestBalanceAt ||
-        parseTimestampMs(card.lastTransactionAt) >
+        parseTimestampMs(effectiveTimestamp) >
           parseTimestampMs(group.latestBalanceAt)
       ) {
-        group.latestBalanceAt = card.lastTransactionAt;
+        group.latestBalanceAt = effectiveTimestamp;
       }
     }
   }
@@ -660,6 +840,7 @@ export const buildDashboardSummary = (
  */
 export const withRunningBalances = (
   transactions: ReadonlyArray<TransactionRecord>,
+  openingBalanceCents = 0,
 ): ReadonlyArray<TransactionWithRunningBalance> => {
   const ascending = [...transactions].sort((a, b) => {
     const tDiff =
@@ -668,7 +849,7 @@ export const withRunningBalances = (
     return a.id - b.id;
   });
 
-  let running = 0;
+  let running = openingBalanceCents;
   const computed: TransactionWithRunningBalance[] = ascending.map((txn) => {
     running += txn.amountCents;
     return { ...txn, runningBalanceCents: running };
@@ -679,6 +860,7 @@ export const withRunningBalances = (
 
 export const withCreditCardRunningBalances = (
   transactions: ReadonlyArray<CreditCardTransactionRecord>,
+  openingBalanceCents = 0,
 ): ReadonlyArray<CreditCardTransactionWithRunningBalance> => {
   const ascending = [...transactions].sort((a, b) => {
     const tDiff = parseTimestampMs(a.date) - parseTimestampMs(b.date);
@@ -686,7 +868,7 @@ export const withCreditCardRunningBalances = (
     return a.id - b.id;
   });
 
-  let running = 0;
+  let running = openingBalanceCents;
   const computed: CreditCardTransactionWithRunningBalance[] = ascending.map(
     (txn) => {
       running += txn.amountCents;

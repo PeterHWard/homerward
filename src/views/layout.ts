@@ -1,7 +1,12 @@
 import type { AuthenticatedPrincipal } from "../http/router.js";
 import { escapeHtml } from "./html.js";
 
-export type NavKey = "dashboard" | "expenses";
+export type NavKey =
+  | "dashboard"
+  | "transactions"
+  | "expenses"
+  | "repair"
+  | "admin";
 
 export interface PageLayoutOptions {
   readonly title: string;
@@ -48,9 +53,25 @@ export const renderLayout = ({
             href="/finance"
           >Dashboard</a>
           <a
+            class="nav-link${activeNav === "transactions" ? " active fw-semibold" : ""}"
+            href="/finance/transactions"
+          >Transactions</a>
+          <a
             class="nav-link${activeNav === "expenses" ? " active fw-semibold" : ""}"
             href="/finance/expenses"
           >Expenses Report</a>
+          <a
+            class="nav-link${activeNav === "repair" ? " active fw-semibold" : ""}"
+            href="/finance/repair"
+          >Transaction Repair</a>
+          ${
+            !user || user.roles.includes("ADMIN")
+              ? `<a
+                  class="nav-link${activeNav === "admin" ? " active fw-semibold" : ""}"
+                  href="/admin"
+                >Admin</a>`
+              : ""
+          }
         </div>
         ${
           user

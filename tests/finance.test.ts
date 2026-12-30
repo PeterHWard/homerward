@@ -19,6 +19,7 @@ import {
   parseDollarsToCents,
   STALE_THRESHOLD_MS,
 } from "../src/features/finance/domain.js";
+import { makeFinanceRepository } from "../src/features/finance/repository.js";
 import { FinanceService } from "../src/features/finance/service.js";
 import { handleHttpRequest, makeAppLayer } from "../src/index.js";
 
@@ -106,16 +107,26 @@ describe("finance service & SQLite constraints", () => {
             institutionName: "Chase",
             lastFour: "1234",
             accountType: "checking",
-            openingBalanceDollars: "1000.00",
-            openingBalanceAt: freshTime,
+          });
+          yield* finance.createTransaction({
+            accountId: chaseChecking.id,
+            occurredAt: freshTime,
+            amountDollars: "1000.00",
+            direction: "credit",
+            description: "Initial Deposit",
           });
           const chaseSavings = yield* finance.createAccount({
             name: "Emergency Fund",
             institutionName: "Chase",
             lastFour: "5678",
             accountType: "savings",
-            openingBalanceDollars: "5000.00",
-            openingBalanceAt: staleTime,
+          });
+          yield* finance.createTransaction({
+            accountId: chaseSavings.id,
+            occurredAt: staleTime,
+            amountDollars: "5000.00",
+            direction: "credit",
+            description: "Savings Deposit",
           });
 
           // Same last four at a DIFFERENT bank is allowed
@@ -124,8 +135,13 @@ describe("finance service & SQLite constraints", () => {
             institutionName: "Ally Bank",
             lastFour: "1234",
             accountType: "savings",
-            openingBalanceDollars: "2500.50",
-            openingBalanceAt: freshTime,
+          });
+          yield* finance.createTransaction({
+            accountId: allySavings.id,
+            occurredAt: freshTime,
+            amountDollars: "2500.50",
+            direction: "credit",
+            description: "Ally Deposit",
           });
           expect(allySavings.lastFour).toBe("1234");
 
@@ -219,7 +235,7 @@ describe("finance service & SQLite constraints", () => {
           expect(detail.transactions.length).toBe(2);
           expect(detail.transactions[0]!.description).toBe("Groceries");
           expect(detail.transactions[0]!.runningBalanceCents).toBe(84975);
-          expect(detail.transactions[1]!.description).toBe("Opening Balance");
+          expect(detail.transactions[1]!.description).toBe("Initial Deposit");
           expect(detail.transactions[1]!.runningBalanceCents).toBe(100000);
 
           // Deleting a transaction recalculates the current balance
@@ -289,7 +305,7 @@ describe("finance service & SQLite constraints", () => {
       });
       const cookie = (loginRes.headers.get("set-cookie") ?? "").split(";")[0]!;
 
-      // Create an account with a 10-day-old opening balance via Datastar POST
+      // Create an account via Datastar POST, then record a 10-day-old transaction
       const tenDaysAgo = new Date(
         Date.now() - 10 * 24 * 60 * 60 * 1000,
       ).toISOString();
@@ -305,8 +321,6 @@ describe("finance service & SQLite constraints", () => {
           acctInstitution: "Capital One",
           acctLastFour: "4821",
           acctType: "checking",
-          acctOpeningBalance: "3200.00",
-          acctOpeningAt: tenDaysAgo,
           financeSearch: "",
           financeStaleOnly: false,
         }),
@@ -316,8 +330,29 @@ describe("finance service & SQLite constraints", () => {
       expect(sseBody).toContain("Capital One");
       expect(sseBody).toContain("Main Checking");
       expect(sseBody).toContain("4821");
-      expect(sseBody).toContain("$3,200.00");
-      expect(sseBody).toContain("Stale (10d)");
+
+      const txnRes = await fetch(`${base}/finance/transactions`, {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify({
+          txnAccountId: "1",
+          txnDirection: "credit",
+          txnAmount: "3200.00",
+          txnOccurredAt: tenDaysAgo,
+          txnDescription: "Payroll",
+          txnNotes: "",
+          financeSearch: "",
+          financeStaleOnly: false,
+        }),
+      });
+      expect(txnRes.status).toBe(200);
+      const txnBody = await txnRes.text();
+      expect(txnBody).toContain("$3,200.00");
+      expect(txnBody).toContain("Stale (10d)");
 
       // Load dashboard page directly and verify bank card + stale flag
       const dashRes = await fetch(`${base}/finance`, {
@@ -409,7 +444,25 @@ describe("CSV transaction import", () => {
       const commonCols = await db.query<{ readonly name: string }>(
         "PRAGMA table_info(transactions)",
       );
-      expect(commonCols.map((c) => c.name)).toEqual(["transaction_id"]);
+      expect(commonCols.map((c) => c.name)).toEqual([
+        "transaction_id",
+        "datasource",
+        "institution_id",
+        "sort_order",
+      ]);
+
+      const derivedInst = await db.queryOne<{
+        readonly id: number;
+        readonly name: string;
+      }>("SELECT id, name FROM institutions WHERE name = 'Chase'");
+      expect(derivedInst).toBeDefined();
+
+      const commonRow = await db.queryOne<{
+        readonly datasource: string;
+        readonly institution_id: number;
+      }>("SELECT datasource, institution_id FROM transactions WHERE transaction_id = 10");
+      expect(commonRow?.datasource).toBe("manual-add");
+      expect(commonRow?.institution_id).toBe(derivedInst!.id);
 
       const bankCols = await db.query<{ readonly name: string }>(
         "PRAGMA table_info(bank_transactions)",
@@ -550,22 +603,25 @@ describe("CSV transaction import", () => {
       expect(commitLoc1).toContain("opening balance");
 
       // Verify current balance matches the CSV's latest Current balance ($5,581.29)
+      // with de facto opening balance stored on the account (no synthetic Opening Balance row!)
       const detail1 = await runtime.runPromise(
         Effect.flatMap(FinanceService, (f) => f.getAccountDetail(accountId)),
       );
       expect(detail1.account.currentBalanceCents).toBe(558129);
+      expect(detail1.account.openingBalanceCents).toBe(422879); // 4223.79 - (-5.00)
       expect(detail1.account.lastTransactionAt).toBe("2026-12-14");
-      expect(detail1.transactions.length).toBe(4); // Opening Balance + 3 CSV rows
+      expect(detail1.transactions.length).toBe(3); // ONLY the 3 real CSV rows
       expect(detail1.imports.length).toBe(1);
       const firstImport = detail1.imports[0]!;
       expect(firstImport.importId).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
       );
       expect(firstImport.filename).toBe("SOFI-Checking.csv");
-      expect(firstImport.transactionCount).toBe(4);
+      expect(firstImport.transactionCount).toBe(3);
       expect(Date.parse(firstImport.importedAt)).not.toBeNaN();
       for (const txn of detail1.transactions) {
         expect(txn.importId).toBe(firstImport.importId);
+        expect(txn.datasource).toBe("file:SOFI-Checking.csv");
       }
 
       // Step 2: Upload overlapping CSV with existing date+amount matches
@@ -693,7 +749,7 @@ describe("CSV transaction import", () => {
         Effect.flatMap(FinanceService, (f) => f.getAccountDetail(accountId)),
       );
       expect(detail2.account.currentBalanceCents).toBe(549500);
-      expect(detail2.transactions.length).toBe(6);
+      expect(detail2.transactions.length).toBe(5);
       expect(detail2.imports.length).toBe(2);
 
       // Undo only the second import via HTTP DELETE and verify balance & rows revert to first import
@@ -720,7 +776,7 @@ describe("CSV transaction import", () => {
         Effect.flatMap(FinanceService, (f) => f.getAccountDetail(accountId)),
       );
       expect(detailAfterUndo.account.currentBalanceCents).toBe(558129);
-      expect(detailAfterUndo.transactions.length).toBe(4);
+      expect(detailAfterUndo.transactions.length).toBe(3);
       expect(detailAfterUndo.imports.length).toBe(1);
       expect(detailAfterUndo.imports[0]!.importId).toBe(firstImport.importId);
 
@@ -754,7 +810,7 @@ describe("CSV transaction import", () => {
       const detailAfterCancel = await runtime.runPromise(
         Effect.flatMap(FinanceService, (f) => f.getAccountDetail(accountId)),
       );
-      expect(detailAfterCancel.transactions.length).toBe(4);
+      expect(detailAfterCancel.transactions.length).toBe(3);
       expect(detailAfterCancel.imports.length).toBe(1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -790,8 +846,13 @@ describe("CSV transaction import", () => {
             institutionName: "SoFi",
             lastFour: "7777",
             accountType: "checking",
-            openingBalanceDollars: "1000.00",
-            openingBalanceAt: "2026-12-01",
+          });
+          yield* finance.createTransaction({
+            accountId: acct.id,
+            occurredAt: "2026-12-01",
+            amountDollars: "1000.00",
+            direction: "credit",
+            description: "Initial Deposit",
           });
 
           // Upload a CSV where existing records ($1,000.00) do NOT match CSV starting balance ($1,050.00)
@@ -899,6 +960,7 @@ describe("CSV transaction import", () => {
             expensePrimaryCategory: "Groceries",
           });
           expect(bankDebit.expensePrimaryCategory).toBe("Groceries");
+          expect(bankDebit.datasource).toBe("manual-add");
 
           const bankCredit = yield* finance.createTransaction({
             accountId: acct.id,
@@ -1205,6 +1267,783 @@ describe("Credit cards & credit card CSV import", () => {
       const dashHtml = await dashRes.text();
       expect(dashHtml).toContain('data-issuer-card="Capital One"');
       expect(dashHtml).toContain("Capital One Savor");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await runtime.dispose();
+    }
+  });
+
+  it("tracks sync_timestamp via isCurrent on CSV import and manual Mark Current button", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-sync-"));
+    tempDirs.push(dir);
+
+    const configLayer = makeAppConfigLayer({
+      dbPath: path.join(dir, "sync.db"),
+      auth: {
+        enabled: true,
+        cookieSecret: "sync-test-secret",
+        cookieName: "homerward_auth",
+        cookieSecure: false,
+        cookieMaxAgeSeconds: 3600,
+        requiredRole: "USER",
+        passwordIterations: 1000,
+        passwordKeyLengthBits: 512,
+      },
+    });
+    const runtime = ManagedRuntime.make(makeAppLayer(configLayer));
+    const server = createServer((req, res) => {
+      void runtime.runPromise(handleHttpRequest(req, res));
+    });
+
+    try {
+      const { accountId, cardId } = await runtime.runPromise(
+        Effect.gen(function* () {
+          const auth = yield* AuthService;
+          yield* auth.createOrUpdateUser({
+            email: "sync@example.com",
+            password: "SyncPassword123!",
+            roles: ["USER"],
+          });
+          const finance = yield* FinanceService;
+          const oldDate = new Date(
+            Date.now() - 20 * 24 * 60 * 60 * 1000,
+          ).toISOString();
+          const acct = yield* finance.createAccount({
+            name: "Quiet Savings",
+            institutionName: "Ally",
+            lastFour: "8888",
+            accountType: "savings",
+          });
+          yield* finance.createTransaction({
+            accountId: acct.id,
+            occurredAt: oldDate,
+            amountDollars: "1000.00",
+            direction: "credit",
+            description: "Old Deposit",
+          });
+          const card = yield* finance.createCreditCard({
+            name: "Backup Card",
+            issuer: "Chase",
+            lastFourDigits: "3333",
+          });
+          yield* finance.createCreditCardTransaction({
+            creditCardId: card.id,
+            date: oldDate.slice(0, 10),
+            amountDollars: "15.00",
+            direction: "debit",
+            description: "Old Charge",
+          });
+          return { accountId: acct.id, cardId: card.id };
+        }),
+      );
+
+      // Initially both are stale (last transaction 20 days ago, never synced)
+      const beforeBank = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.getAccountDetail(accountId)),
+      );
+      expect(beforeBank.account.isStale).toBe(true);
+      expect(beforeBank.account.lastSyncedAt).toBeNull();
+
+      // Staging & committing CSV with isCurrent=false leaves lastSyncedAt null (still stale)
+      const historicalCsv = [
+        "Date,Description,Type,Amount,Current balance,Status",
+        "2026-11-01,Interest,ACH,2.50,1002.50,Posted",
+      ].join("\n");
+      const stagedOld = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) =>
+          f.stageTransactionsCsv({
+            accountId,
+            csvText: historicalCsv,
+            filename: "old.csv",
+            isCurrent: false,
+          }),
+        ),
+      );
+      await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) =>
+          f.commitStagedImport(accountId, stagedOld.staging.stagingId, {
+            forceUpload: true,
+          }),
+        ),
+      );
+      const afterOldCsv = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.getAccountDetail(accountId)),
+      );
+      expect(afterOldCsv.account.lastSyncedAt).toBeNull();
+      expect(afterOldCsv.account.isStale).toBe(true);
+
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const { port } = server.address() as AddressInfo;
+      const base = `http://127.0.0.1:${port}`;
+
+      const loginRes = await fetch(`${base}/login`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          email: "sync@example.com",
+          password: "SyncPassword123!",
+          next: "/finance",
+        }),
+      });
+      const cookie = (loginRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+      // Manually mark bank account current via POST /finance/accounts/:id/sync
+      const syncBankRes = await fetch(
+        `${base}/finance/accounts/${accountId}/sync`,
+        {
+          method: "POST",
+          headers: { Cookie: cookie, Accept: "text/event-stream" },
+        },
+      );
+      expect(syncBankRes.status).toBe(200);
+      expect(await syncBankRes.text()).toContain("Account marked current.");
+
+      const afterSyncBank = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.getAccountDetail(accountId)),
+      );
+      expect(afterSyncBank.account.lastSyncedAt).not.toBeNull();
+      expect(afterSyncBank.account.isStale).toBe(false);
+
+      // Manually mark credit card current via POST /finance/credit-cards/:id/sync
+      const syncCardRes = await fetch(
+        `${base}/finance/credit-cards/${cardId}/sync`,
+        {
+          method: "POST",
+          headers: { Cookie: cookie, Accept: "text/event-stream" },
+        },
+      );
+      expect(syncCardRes.status).toBe(200);
+      expect(await syncCardRes.text()).toContain("Credit card marked current.");
+
+      const afterSyncCard = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.getCreditCardDetail(cardId)),
+      );
+      expect(afterSyncCard.card.lastSyncedAt).not.toBeNull();
+      expect(afterSyncCard.card.isStale).toBe(false);
+
+      // Verify de facto opening balance via Set Current Balance (reconcile):
+      // Account has $1,002.50 in transactions; reconciling current balance to $1,500.00 sets openingBalanceCents = $497.50 without adding a fake transaction
+      const reconciled = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) =>
+          f.reconcileAccountBalance(accountId, "1500.00"),
+        ),
+      );
+      expect(reconciled.currentBalanceCents).toBe(150000);
+      expect(reconciled.openingBalanceCents).toBe(49750);
+      const afterReconcile = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.getAccountDetail(accountId)),
+      );
+      expect(afterReconcile.transactions.length).toBe(2);
+      expect(afterReconcile.transactions[0]!.runningBalanceCents).toBe(150000);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await runtime.dispose();
+    }
+  });
+
+  it("manages institutions on /admin, enforces ADMIN role, and tags transactions with institution_id", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-inst-"));
+    tempDirs.push(dir);
+
+    const configLayer = makeAppConfigLayer({
+      dbPath: path.join(dir, "inst.db"),
+      auth: {
+        enabled: true,
+        cookieSecret: "inst-test-secret",
+        cookieName: "homerward_auth",
+        cookieSecure: false,
+        cookieMaxAgeSeconds: 3600,
+        requiredRole: "USER",
+        passwordIterations: 1000,
+        passwordKeyLengthBits: 512,
+      },
+    });
+    const runtime = ManagedRuntime.make(makeAppLayer(configLayer));
+    const server = createServer((req, res) => {
+      void runtime.runPromise(handleHttpRequest(req, res));
+    });
+
+    try {
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const auth = yield* AuthService;
+          yield* auth.createOrUpdateUser({
+            email: "admin@example.com",
+            password: "AdminPassword123!",
+            roles: ["USER", "ADMIN"],
+          });
+          yield* auth.createOrUpdateUser({
+            email: "regular@example.com",
+            password: "RegularPassword123!",
+            roles: ["USER"],
+          });
+        }),
+      );
+
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const { port } = server.address() as AddressInfo;
+      const base = `http://127.0.0.1:${port}`;
+
+      const loginAs = async (email: string, password: string) => {
+        const res = await fetch(`${base}/login`, {
+          method: "POST",
+          redirect: "manual",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ email, password, next: "/admin" }),
+        });
+        return (res.headers.get("set-cookie") ?? "").split(";")[0]!;
+      };
+
+      const adminCookie = await loginAs("admin@example.com", "AdminPassword123!");
+      const userCookie = await loginAs("regular@example.com", "RegularPassword123!");
+
+      // Regular USER gets 403 on /admin
+      const forbiddenRes = await fetch(`${base}/admin`, {
+        headers: { Cookie: userCookie },
+      });
+      expect(forbiddenRes.status).toBe(403);
+
+      // ADMIN creates an institution with login URL
+      const createInstRes = await fetch(`${base}/admin/institutions`, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          Cookie: adminCookie,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          name: "SoFi",
+          loginUrl: "https://www.sofi.com/login",
+        }),
+      });
+      expect(createInstRes.status).toBe(303);
+
+      const institutions = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) => f.listInstitutions()),
+      );
+      expect(institutions.length).toBe(1);
+      const sofi = institutions[0]!;
+      expect(sofi.name).toBe("SoFi");
+      expect(sofi.loginUrl).toBe("https://www.sofi.com/login");
+
+      // Create bank account & credit card referencing sofi.id and verify transactions carry institution_id
+      const { bankTxn, ccTxn } = await runtime.runPromise(
+        Effect.gen(function* () {
+          const finance = yield* FinanceService;
+          const acct = yield* finance.createAccount({
+            name: "SoFi Checking",
+            institutionId: sofi.id,
+            lastFour: "4063",
+            accountType: "checking",
+          });
+          const card = yield* finance.createCreditCard({
+            name: "SoFi Credit Card",
+            institutionId: sofi.id,
+            lastFourDigits: "9999",
+          });
+          const bt = yield* finance.createTransaction({
+            accountId: acct.id,
+            occurredAt: "2026-12-28",
+            amountDollars: "25.00",
+            direction: "debit",
+            description: "Lunch",
+          });
+          const ct = yield* finance.createCreditCardTransaction({
+            creditCardId: card.id,
+            date: "2026-12-28",
+            amountDollars: "12.00",
+            direction: "debit",
+            description: "Coffee",
+          });
+          return { bankTxn: bt, ccTxn: ct };
+        }),
+      );
+      expect(bankTxn.institutionId).toBe(sofi.id);
+      expect(ccTxn.institutionId).toBe(sofi.id);
+
+      // Deleting an in-use institution is blocked
+      const delInUse = await fetch(
+        `${base}/admin/institutions/${sofi.id}/delete`,
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: { Cookie: adminCookie },
+        },
+      );
+      expect(delInUse.status).toBe(303);
+      expect(
+        decodeURIComponent(delInUse.headers.get("location") ?? ""),
+      ).toContain("Cannot delete this institution");
+
+      // Dashboard renders the institution Login link
+      const dashRes = await fetch(`${base}/finance`, {
+        headers: { Cookie: adminCookie },
+      });
+      expect(await dashRes.text()).toContain("https://www.sofi.com/login");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await runtime.dispose();
+    }
+  });
+
+  it("persists balance_cents on bank and CC transactions and backfills via one-off migration", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-balance-"));
+    tempDirs.push(dir);
+    const cfg = makeAppConfig({ dbPath: path.join(dir, "balance-migration.db") });
+    const db1 = openSqliteAppDatabase(cfg);
+    try {
+      const repo = makeFinanceRepository(db1);
+      const acct = await Effect.runPromise(
+        repo.createAccount({
+          name: "Checking",
+          institutionName: "SoFi",
+          institutionId: null,
+          lastFour: "1234",
+          accountType: "checking",
+        }),
+      );
+      await Effect.runPromise(repo.updateAccountOpeningBalance(acct.id, 100000)); // $1,000.00
+      await Effect.runPromise(
+        repo.createTransaction({
+          accountId: acct.id,
+          occurredAt: "2026-10-01",
+          amountCents: -2500, // -$25.00 -> $975.00
+          description: "Lunch",
+          notes: "",
+          expensePrimaryCategory: "Food",
+        }),
+      );
+      await Effect.runPromise(
+        repo.createTransaction({
+          accountId: acct.id,
+          occurredAt: "2026-10-02",
+          amountCents: 50000, // +$500.00 -> $1,475.00
+          description: "Paycheck",
+          notes: "",
+          expensePrimaryCategory: null,
+        }),
+      );
+
+      const bankTxns = await Effect.runPromise(
+        repo.listTransactionsForAccount(acct.id),
+      );
+      // DESC order: Oct 2 ($1,475.00), Oct 1 ($975.00)
+      expect(bankTxns.map((t) => t.balanceCents)).toEqual([147500, 97500]);
+
+      const card = await Effect.runPromise(
+        repo.createCreditCard({
+          name: "Venture",
+          issuer: "Capital One",
+          institutionId: null,
+          lastFourDigits: "2699",
+        }),
+      );
+      await Effect.runPromise(repo.updateCreditCardOpeningBalance(card.id, 10000)); // $100.00 owed
+      await Effect.runPromise(
+        repo.createCreditCardTransaction({
+          creditCardId: card.id,
+          date: "2026-10-01",
+          postedDate: "2026-10-02",
+          amountCents: 4500, // +$45.00 charge -> $145.00 owed
+          expensePrimaryCategory: "Dining",
+          description: "Dinner",
+        }),
+      );
+      await Effect.runPromise(
+        repo.createCreditCardTransaction({
+          creditCardId: card.id,
+          date: "2026-10-03",
+          postedDate: "2026-10-03",
+          amountCents: -5000, // -$50.00 payment -> $95.00 owed
+          expensePrimaryCategory: null,
+          description: "Payment",
+        }),
+      );
+
+      const ccTxns = await Effect.runPromise(
+        repo.listTransactionsForCreditCard(card.id),
+      );
+      // DESC order: Oct 3 ($95.00), Oct 1 ($145.00)
+      expect(ccTxns.map((t) => t.balanceCents)).toEqual([9500, 14500]);
+
+      // Simulate pre-migration rows with NULL balance_cents
+      await db1.execute("UPDATE bank_transactions SET balance_cents = NULL");
+      await db1.execute(
+        "UPDATE credit_card_transactions SET balance_cents = NULL",
+      );
+    } finally {
+      await db1.close();
+    }
+
+    // Reopen DB -> one-off migration backfills balance_cents working backward from current balance
+    const db2 = openSqliteAppDatabase(cfg);
+    try {
+      const repo2 = makeFinanceRepository(db2);
+      const bankTxns2 = await Effect.runPromise(repo2.listAllBankTransactions());
+      const ccTxns2 = await Effect.runPromise(
+        repo2.listAllCreditCardTransactions(),
+      );
+      expect(bankTxns2.map((t) => t.balanceCents)).toEqual([147500, 97500]);
+      expect(ccTxns2.map((t) => t.balanceCents)).toEqual([9500, 14500]);
+    } finally {
+      await db2.close();
+    }
+  });
+
+  it("maintains initial adjustment_transactions, updates them when older historical records are added, and supports gap adjustments", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-adj-"));
+    tempDirs.push(dir);
+    const cfg = makeAppConfig({ dbPath: path.join(dir, "adj.db") });
+    const db = openSqliteAppDatabase(cfg);
+    try {
+      const repo = makeFinanceRepository(db);
+
+      // 1. Create bank account & set starting balance $1,000.00 + transaction on Oct 10 (-$20.00 -> $980.00)
+      const acct = await Effect.runPromise(
+        repo.createAccount({
+          name: "Checking",
+          institutionName: "SoFi",
+          institutionId: null,
+          lastFour: "5555",
+          accountType: "checking",
+        }),
+      );
+      await Effect.runPromise(repo.updateAccountOpeningBalance(acct.id, 100000));
+      await Effect.runPromise(
+        repo.createTransaction({
+          accountId: acct.id,
+          occurredAt: "2026-10-10",
+          amountCents: -2000,
+          description: "Coffee",
+          notes: "",
+          expensePrimaryCategory: "Food",
+        }),
+      );
+
+      let adjs = await Effect.runPromise(
+        repo.listAdjustmentTransactionsForAccount("bank", acct.id),
+      );
+      expect(adjs.length).toBe(1);
+      expect(adjs[0]!.isInitial).toBe(true);
+      expect(adjs[0]!.occurredAt).toBe("2026-10-09"); // day before oldest txn
+      expect(adjs[0]!.amountCents).toBe(100000);
+      expect(adjs[0]!.balanceCents).toBe(100000);
+      expect(adjs[0]!.transactionId).toBeGreaterThan(0);
+
+      // 2. Add historical record older than Oct 10: Oct 05 (+$200.00)
+      // Initial adjustment should update to Oct 04 with amount/balance $800.00 so Oct 10 stays $980.00!
+      await Effect.runPromise(
+        repo.createTransaction({
+          accountId: acct.id,
+          occurredAt: "2026-10-05",
+          amountCents: 20000,
+          description: "Historical Deposit",
+          notes: "",
+          expensePrimaryCategory: null,
+        }),
+      );
+
+      adjs = await Effect.runPromise(
+        repo.listAdjustmentTransactionsForAccount("bank", acct.id),
+      );
+      expect(adjs.length).toBe(1);
+      expect(adjs[0]!.isInitial).toBe(true);
+      expect(adjs[0]!.occurredAt).toBe("2026-10-04");
+      expect(adjs[0]!.amountCents).toBe(80000);
+      expect(adjs[0]!.balanceCents).toBe(80000);
+
+      const txnsAfterHist = await Effect.runPromise(
+        repo.listTransactionsForAccount(acct.id),
+      );
+      // DESC order: Oct 10 ($980.00), Oct 05 ($1,000.00)
+      expect(txnsAfterHist.map((t) => t.balanceCents)).toEqual([98000, 100000]);
+
+      const summaryAfterHist = await Effect.runPromise(
+        repo.getAccountSummaryById(acct.id),
+      );
+      expect(summaryAfterHist?.currentBalanceCents).toBe(98000);
+      expect(summaryAfterHist?.openingBalanceCents).toBe(80000);
+
+      // 3. Add a gap adjustment on Oct 08 (+$50.00) to true up a missing transaction
+      const gapAdj = await Effect.runPromise(
+        repo.createAdjustmentTransaction({
+          accountType: "bank",
+          accountId: acct.id,
+          occurredAt: "2026-10-08",
+          description: "Missing interest true-up",
+          amountCents: 5000,
+        }),
+      );
+      expect(gapAdj.isInitial).toBe(false);
+      expect(gapAdj.amountCents).toBe(5000);
+      expect(gapAdj.balanceCents).toBe(105000); // $1,000.00 + $50.00
+
+      const txnsAfterGap = await Effect.runPromise(
+        repo.listTransactionsForAccount(acct.id),
+      );
+      // DESC order: Oct 10 ($1,030.00), Oct 05 ($1,000.00)
+      expect(txnsAfterGap.map((t) => t.balanceCents)).toEqual([103000, 100000]);
+
+      const summaryAfterGap = await Effect.runPromise(
+        repo.getAccountSummaryById(acct.id),
+      );
+      expect(summaryAfterGap?.currentBalanceCents).toBe(103000);
+
+      // Deleting the initial adjustment is blocked; deleting the gap adjustment succeeds
+      const delInitial = await Effect.runPromise(
+        repo.deleteAdjustmentTransaction(adjs[0]!.id, "bank", acct.id),
+      );
+      expect(delInitial).toBe(false);
+
+      const delGap = await Effect.runPromise(
+        repo.deleteAdjustmentTransaction(gapAdj.id, "bank", acct.id),
+      );
+      expect(delGap).toBe(true);
+
+      const summaryAfterDel = await Effect.runPromise(
+        repo.getAccountSummaryById(acct.id),
+      );
+      expect(summaryAfterDel?.currentBalanceCents).toBe(98000);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("diagnoses unreconciled balance pairs on Transaction Repair and resolves gaps with corrective transactions and sort_order", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "homerward-repair-"));
+    tempDirs.push(dir);
+    const configLayer = makeAppConfigLayer({
+      dbPath: path.join(dir, "repair.db"),
+      auth: {
+        enabled: true,
+        cookieSecret: "repair-test-secret",
+        cookieName: "homerward_auth",
+        cookieSecure: false,
+        cookieMaxAgeSeconds: 3600,
+        requiredRole: "USER",
+        passwordIterations: 1000,
+        passwordKeyLengthBits: 512,
+      },
+    });
+    const runtime = ManagedRuntime.make(makeAppLayer(configLayer));
+    const server = createServer((req, res) => {
+      void runtime.runPromise(handleHttpRequest(req, res));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const auth = yield* AuthService;
+          yield* auth.createOrUpdateUser({
+            email: "repair@example.com",
+            password: "Password123!",
+            firstName: "Repair",
+            lastName: "User",
+            roles: ["USER"],
+          });
+        }),
+      );
+
+      // Login
+      const loginRes = await fetch(`${base}/login`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          email: "repair@example.com",
+          password: "Password123!",
+        }),
+      });
+      const cookie = (loginRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+      // Create bank account and force-import a CSV containing a -$50.00 gap between two same-date transactions
+      const { accountId, firstTxnId, secondTxnId } = await runtime.runPromise(
+        Effect.gen(function* () {
+          const finance = yield* FinanceService;
+          const acct = yield* finance.createAccount({
+            name: "SoFi Checking",
+            institutionName: "SoFi",
+            lastFour: "7777",
+            accountType: "checking",
+          });
+          // SoFi CSV is newest-first:
+          // - 2026-10-01 Deposit (+$100.00, bal $1,100.00) -> implies opening balance $1,000.00
+          // - 2026-10-02 Lunch (-$10.00, bal $1,090.00)
+          // - (missing -$50.00 transaction on 2026-10-02!)
+          // - 2026-10-02 Dinner (-$20.00, bal $1,020.00) -> expected $1,070.00, actual $1,020.00 (gap -$50.00, sameDate!)
+          const csv = [
+            "Date,Description,Type,Amount,Current balance,Status",
+            "2026-10-02,Dinner,DEBIT_CARD,-20.00,1020.00,Posted",
+            "2026-10-02,Lunch,DEBIT_CARD,-10.00,1090.00,Posted",
+            "2026-10-01,Deposit,DIRECT_DEPOSIT,100.00,1100.00,Posted",
+          ].join("\n");
+          const staged = yield* finance.stageTransactionsCsv({
+            accountId: acct.id,
+            csvText: csv,
+            filename: "gap.csv",
+            seedOpeningBalance: true,
+          });
+          yield* finance.commitStagedImport(acct.id, staged.staging.stagingId, {
+            forceUpload: true,
+          });
+          const detail = yield* finance.getAccountDetail(acct.id);
+          const first = detail.transactions.find(
+            (t) => t.description === "Lunch",
+          )!;
+          const second = detail.transactions.find(
+            (t) => t.description === "Dinner",
+          )!;
+          return {
+            accountId: acct.id,
+            firstTxnId: first.transactionId,
+            secondTxnId: second.transactionId,
+          };
+        }),
+      );
+
+      // Overview page detects the unreconciled balance issue
+      const overviewRes = await fetch(`${base}/finance/repair`, {
+        headers: { Cookie: cookie },
+      });
+      expect(overviewRes.status).toBe(200);
+      const overviewHtml = await overviewRes.text();
+      expect(overviewHtml).toContain("Transaction Repair");
+      expect(overviewHtml).toContain("Unreconciled Balance");
+      expect(overviewHtml).toContain(`/finance/repair/bank/${accountId}`);
+
+      // Diagnose view lists the exact discrepancy pair (-$50.00 gap)
+      const diagBefore = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) =>
+          f.diagnoseAccountBalance("bank", accountId),
+        ),
+      );
+      expect(diagBefore.card.issues.length).toBe(1);
+      expect(diagBefore.card.deltaCents).toBe(-5000);
+      expect(diagBefore.discrepancyPairs.length).toBe(1);
+      expect(diagBefore.discrepancyPairs[0]!.gapCents).toBe(-5000);
+      expect(diagBefore.discrepancyPairs[0]!.sameDate).toBe(true);
+
+      // Dashboard does not show an insert transaction button
+      const dashRes = await fetch(`${base}/finance`, {
+        headers: { Cookie: cookie },
+      });
+      const dashHtml = await dashRes.text();
+      expect(dashHtml).not.toContain("+ Record Bank Txn");
+
+      const diagPageRes = await fetch(
+        `${base}/finance/repair/bank/${accountId}`,
+        { headers: { Cookie: cookie } },
+      );
+      expect(diagPageRes.status).toBe(200);
+      const diagHtml = await diagPageRes.text();
+      expect(diagHtml).toContain("Balance Discrepancy Pairs");
+      expect(diagHtml).toContain("Insert Corrective");
+      expect(diagHtml).not.toContain("+ Insert Transaction");
+      expect(diagHtml).toContain("Swap Order");
+
+      // Insert a corrective adjustment transaction of -$50.00 on 2026-10-02 strictly between Lunch and Dinner
+      await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) =>
+          f.insertCorrectiveTransaction({
+            kind: "adjustment",
+            accountType: "bank",
+            accountId,
+            date: "2026-10-02",
+            amountDollars: "-50.00",
+            description: "Missing ATM withdrawal true-up",
+            afterTransactionId: firstTxnId,
+            beforeTransactionId: secondTxnId,
+          }),
+        ),
+      );
+
+      // Diagnose again: completely reconciled!
+      const diagAfter = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) =>
+          f.diagnoseAccountBalance("bank", accountId),
+        ),
+      );
+      expect(diagAfter.card.issues.length).toBe(0);
+      expect(diagAfter.card.deltaCents).toBe(0);
+      expect(diagAfter.discrepancyPairs.length).toBe(0);
+      // Verify sort_order placed the corrective adjustment strictly between Lunch and Dinner
+      const nonInitial = diagAfter.timeline.filter((e) => !e.isInitial);
+      expect(nonInitial.map((e) => e.description)).toEqual([
+        "Deposit",
+        "Lunch",
+        "Missing ATM withdrawal true-up",
+        "Dinner",
+      ]);
+      expect(nonInitial.map((e) => e.balanceCents)).toEqual([
+        110000, 109000, 104000, 102000,
+      ]);
+
+      // Also verify cross-date gap programmatic placement:
+      // Create a second account with a gap between Oct 01 and Oct 03 (where Oct 03 already has 2 transactions).
+      // Inserting the corrective txn on Oct 03 (the later side of the gap) must place it FIRST on Oct 03!
+      const crossAcctId = await runtime.runPromise(
+        Effect.gen(function* () {
+          const finance = yield* FinanceService;
+          const acct = yield* finance.createAccount({
+            name: "Cross Date Checking",
+            institutionName: "SoFi",
+            lastFour: "8888",
+            accountType: "checking",
+          });
+          const csv = [
+            "Date,Description,Type,Amount,Current balance,Status",
+            "2026-10-03,Later Txn,DEBIT_CARD,-10.00,920.00,Posted",
+            "2026-10-03,First Oct 3 Txn,DEBIT_CARD,-20.00,930.00,Posted",
+            "2026-10-01,Initial Oct 1 Txn,DIRECT_DEPOSIT,100.00,1000.00,Posted",
+          ].join("\n");
+          const staged = yield* finance.stageTransactionsCsv({
+            accountId: acct.id,
+            csvText: csv,
+            filename: "cross-gap.csv",
+            seedOpeningBalance: true,
+          });
+          yield* finance.commitStagedImport(acct.id, staged.staging.stagingId, {
+            forceUpload: true,
+          });
+          // Insert -$50.00 on 2026-10-03 WITHOUT explicit after/before IDs -> programmatic detection puts it FIRST on Oct 03
+          yield* finance.insertCorrectiveTransaction({
+            kind: "adjustment",
+            accountType: "bank",
+            accountId: acct.id,
+            date: "2026-10-03",
+            amountDollars: "-50.00",
+            description: "Cross-date gap true-up",
+          });
+          return acct.id;
+        }),
+      );
+
+      const crossDiag = await runtime.runPromise(
+        Effect.flatMap(FinanceService, (f) =>
+          f.diagnoseAccountBalance("bank", crossAcctId),
+        ),
+      );
+      expect(crossDiag.card.issues.length).toBe(0);
+      expect(crossDiag.discrepancyPairs.length).toBe(0);
+      const oct3Entries = crossDiag.timeline.filter(
+        (e) => !e.isInitial && e.date === "2026-10-03",
+      );
+      expect(oct3Entries.map((e) => e.description)).toEqual([
+        "Cross-date gap true-up",
+        "First Oct 3 Txn",
+        "Later Txn",
+      ]);
+      expect(oct3Entries.map((e) => e.balanceCents)).toEqual([
+        95000, 93000, 92000,
+      ]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await runtime.dispose();

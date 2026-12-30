@@ -12,6 +12,7 @@ import type {
   CreditCardSummary,
   CreditCardTransactionWithRunningBalance,
   CreditCardViewModel,
+  InstitutionSummary,
   IssuerCardGroup,
   StagedCreditCardImportReviewData,
 } from "./domain.js";
@@ -33,20 +34,27 @@ export const renderCategoryDatalist = (
 </datalist>`;
 
 const renderCreditCardRow = (card: CreditCardViewModel, now: Date): string => {
-  const ageLabel = formatAgeDays(card.lastTransactionAt, now);
+  const effectiveTs = card.lastSyncedAt ?? card.lastTransactionAt;
+  const ageLabel = formatAgeDays(effectiveTs, now);
   const balanceClass =
     card.currentBalanceCents > 0 ? "text-dark" : "text-success";
 
-  const statusLine = card.lastTransactionAt
+  const statusLine = card.lastSyncedAt
     ? `<span class="text-muted small">
-         Balance as of ${escapeHtml(formatDisplayDateTime(card.lastTransactionAt))}${
+         Synced ${escapeHtml(formatDisplayDateTime(card.lastSyncedAt))}${
            ageLabel ? ` (${escapeHtml(ageLabel)})` : ""
          }
        </span>`
-    : `<span class="text-muted small">No transactions yet</span>`;
+    : card.lastTransactionAt
+      ? `<span class="text-muted small">
+           Balance as of ${escapeHtml(formatDisplayDateTime(card.lastTransactionAt))}${
+             ageLabel ? ` (${escapeHtml(ageLabel)})` : ""
+           }
+         </span>`
+      : `<span class="text-muted small">Not synced yet</span>`;
 
   const staleBadge = card.isStale
-    ? `<span class="badge text-bg-warning text-dark ms-1" title="Last transaction is more than 7 days old">&#9888; Stale (${card.daysSinceLastTransaction}d)</span>`
+    ? `<span class="badge text-bg-warning text-dark ms-1" title="Last sync is more than 7 days old">&#9888; Stale (${card.daysSinceLastTransaction}d)</span>`
     : "";
 
   return `<div class="account-row${card.isStale ? " is-stale" : ""}" data-credit-card-id="${card.id}" data-stale="${card.isStale ? "true" : "false"}">
@@ -66,8 +74,8 @@ const renderCreditCardRow = (card: CreditCardViewModel, now: Date): string => {
           <button
             type="button"
             class="btn btn-outline-primary btn-sm py-0 px-2"
-            data-on:click="@get('/finance/modal/credit-card-transaction?creditCardId=${card.id}')"
-          >+ Txn</button>
+            data-on:click="@get('/finance/modal/credit-card-upload?creditCardId=${card.id}')"
+          >Upload CSV</button>
           <a
             class="btn btn-outline-secondary btn-sm py-0 px-2"
             href="/finance/credit-cards/${card.id}"
@@ -93,6 +101,11 @@ export const renderIssuerCard = (
         <div>
           <div class="d-flex flex-wrap align-items-center gap-2">
             <h3 class="h5 mb-0 fw-semibold">${escapeHtml(group.issuer)}</h3>
+            ${
+              group.loginUrl
+                ? `<a href="${escapeHtml(group.loginUrl)}" target="_blank" rel="noopener noreferrer" class="small text-decoration-none">Login &#8599;</a>`
+                : ""
+            }
             <span class="badge rounded-pill text-bg-light border text-secondary">${group.cards.length} ${group.cards.length === 1 ? "card" : "cards"}</span>
             ${
               hasStale
@@ -114,7 +127,9 @@ export const renderIssuerCard = (
   </div>`;
 };
 
-export const renderCreateCreditCardModal = (): string => `<div id="finance-modal-container">
+export const renderCreateCreditCardModal = (
+  institutions: ReadonlyArray<InstitutionSummary>,
+): string => `<div id="finance-modal-container">
   <div class="hw-modal-backdrop" data-on:click="@get('/finance/modal/close')"></div>
   <div class="modal d-block hw-modal-dialog-wrap" tabindex="-1" role="dialog" aria-modal="true">
     <div class="modal-dialog modal-dialog-centered">
@@ -131,8 +146,19 @@ export const renderCreateCreditCardModal = (): string => `<div id="finance-modal
               <div class="form-text">Must be unique across all credit cards.</div>
             </div>
             <div class="mb-3">
-              <label class="form-label" for="cc-issuer">Issuer <span class="text-danger">*</span></label>
-              <input id="cc-issuer" class="form-control" data-bind:cc-issuer placeholder="e.g. Capital One, Chase, Amex" required />
+              <label class="form-label" for="cc-institution-id">Issuer / Institution <span class="text-danger">*</span></label>
+              <select id="cc-institution-id" class="form-select" data-bind:cc-institution-id required>
+                <option value="" disabled>— Select an institution —</option>
+                ${institutions
+                  .map(
+                    (inst) =>
+                      `<option value="${inst.id}">${escapeHtml(inst.name)}</option>`,
+                  )
+                  .join("")}
+              </select>
+              <div class="form-text">
+                Need to add a new issuer? <a href="/admin">Manage institutions &rarr;</a>
+              </div>
             </div>
             <div class="mb-0">
               <label class="form-label" for="cc-last-four">Last 4 Digits <span class="text-danger">*</span></label>
@@ -142,7 +168,7 @@ export const renderCreateCreditCardModal = (): string => `<div id="finance-modal
           </div>
           <div class="modal-footer">
             <button type="button" class="btn btn-outline-secondary" data-on:click="@get('/finance/modal/close')">Cancel</button>
-            <button type="submit" class="btn btn-primary">Create Credit Card</button>
+            <button type="submit" class="btn btn-primary"${institutions.length === 0 ? " disabled" : ""}>Create Credit Card</button>
           </div>
         </form>
       </div>
@@ -238,7 +264,8 @@ export const renderCreditCardHeaderCard = (
   card: CreditCardViewModel,
   now: Date = new Date(),
 ): string => {
-  const ageLabel = formatAgeDays(card.lastTransactionAt, now);
+  const syncAge = formatAgeDays(card.lastSyncedAt, now);
+  const txnAge = formatAgeDays(card.lastTransactionAt, now);
   return `<div id="credit-card-header-card" class="card shadow-sm mb-4${card.isStale ? " border-warning" : ""}">
     <div class="card-body d-flex flex-wrap justify-content-between align-items-start gap-3">
       <div>
@@ -248,28 +275,47 @@ export const renderCreditCardHeaderCard = (
           <span class="badge text-bg-light border text-dark font-monospace">&bull;&bull;&bull;&bull; ${escapeHtml(card.lastFourDigits)}</span>
           ${
             card.isStale
-              ? `<span class="badge text-bg-warning text-dark">&#9888; Stale: last transaction ${card.daysSinceLastTransaction}d ago</span>`
+              ? `<span class="badge text-bg-warning text-dark">&#9888; Stale (${card.daysSinceLastTransaction}d)</span>`
               : ""
           }
         </div>
         <div class="text-muted">${escapeHtml(card.issuer)}</div>
         <div class="text-muted small mt-1">
           ${
+            card.lastSyncedAt
+              ? `Last synced ${escapeHtml(formatDisplayDateTime(card.lastSyncedAt))}${syncAge ? ` (${escapeHtml(syncAge)})` : ""}`
+              : "Not synced yet"
+          }${
             card.lastTransactionAt
-              ? `Current balance as of ${escapeHtml(formatDisplayDateTime(card.lastTransactionAt))}${ageLabel ? ` (${escapeHtml(ageLabel)})` : ""}`
-              : "No transactions recorded yet"
+              ? ` &middot; Last transaction ${escapeHtml(formatDisplayDateTime(card.lastTransactionAt))}${txnAge ? ` (${escapeHtml(txnAge)})` : ""}`
+              : ""
           }
         </div>
       </div>
       <div class="text-end">
         <div class="text-muted small text-uppercase fw-semibold">Current Balance</div>
         <div class="fs-2 summary-value">${escapeHtml(formatCurrencyCents(card.currentBalanceCents))}</div>
-        <div class="mt-2 d-flex justify-content-end gap-2">
+        <div class="mt-2 d-flex flex-wrap justify-content-end gap-2">
+          <button
+            type="button"
+            class="btn btn-outline-success btn-sm"
+            data-on:click="@post('/finance/credit-cards/${card.id}/sync')"
+          >&#10003; Mark Current</button>
+          <button
+            type="button"
+            class="btn btn-outline-primary btn-sm"
+            data-on:click="@get('/finance/modal/credit-card-upload?creditCardId=${card.id}')"
+          >Upload CSV</button>
           <button
             type="button"
             class="btn btn-primary btn-sm"
             data-on:click="@get('/finance/modal/credit-card-transaction?creditCardId=${card.id}&returnTo=card')"
-          >+ Record Transaction</button>
+          >+ Add Transaction</button>
+          <button
+            type="button"
+            class="btn btn-outline-secondary btn-sm"
+            data-on:click="@get('/finance/modal/credit-card-settings?creditCardId=${card.id}')"
+          >Settings</button>
         </div>
       </div>
     </div>
@@ -280,6 +326,7 @@ export const renderCreditCardTransactionsTable = (
   creditCardId: number,
   transactions: ReadonlyArray<CreditCardTransactionWithRunningBalance>,
   categories: ReadonlyArray<string>,
+  linkedTransactionIds: ReadonlySet<number> = new Set(),
 ): string => `<div id="credit-card-transactions-card" class="card shadow-sm">
   ${renderCategoryDatalist(categories)}
   <div class="card-header bg-white fw-semibold d-flex justify-content-between align-items-center">
@@ -307,7 +354,11 @@ export const renderCreditCardTransactionsTable = (
                   (txn) => `<tr>
                     <td class="text-nowrap">${escapeHtml(formatDisplayDateTime(txn.date))}</td>
                     <td class="text-nowrap text-muted small">${txn.postedDate ? escapeHtml(formatDisplayDateTime(txn.postedDate)) : "—"}</td>
-                    <td class="fw-medium">${escapeHtml(txn.description || "—")}</td>
+                    <td class="fw-medium">${escapeHtml(txn.description || "—")}${
+                      linkedTransactionIds.has(txn.transactionId)
+                        ? ` <span class="badge text-bg-info-subtle text-info-emphasis border border-info-subtle ms-1" title="Linked in self_transfers">Linked Transfer</span>`
+                        : ""
+                    }</td>
                     <td>
                       ${
                         txn.amountCents > 0
@@ -376,6 +427,166 @@ export const renderCreditCardRecentImportsCard = (
   }
 </div>`;
 
+export const renderCreditCardUploadModal = (
+  card: CreditCardSummary,
+): string => `<div id="finance-modal-container">
+  <div class="hw-modal-backdrop" data-on:click="@get('/finance/modal/close')"></div>
+  <div class="modal d-block hw-modal-dialog-wrap" tabindex="-1" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content shadow">
+        <div class="modal-header">
+          <div>
+            <h5 class="modal-title mb-0">Upload Credit Card CSV</h5>
+            <div class="small text-muted">${escapeHtml(card.issuer)} — ${escapeHtml(card.name)} (&bull;&bull;&bull;&bull; ${escapeHtml(card.lastFourDigits)})</div>
+          </div>
+          <button type="button" class="btn-close" aria-label="Close" data-on:click="@get('/finance/modal/close')"></button>
+        </div>
+        <form
+          method="POST"
+          action="/finance/credit-cards/${card.id}/import-csv"
+          enctype="multipart/form-data"
+        >
+          <div class="modal-body">
+            <div class="mb-3">
+              <label class="form-label" for="modal-cc-csv-file">CSV File <span class="text-danger">*</span></label>
+              <input
+                id="modal-cc-csv-file"
+                name="file"
+                type="file"
+                accept=".csv,text/csv"
+                class="form-control"
+                required
+              />
+              <div class="form-text">
+                Expected header: <code>Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit</code>
+              </div>
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="modal-cc-expected-balance">Current Balance ($) <span class="text-muted small">(optional, for validation)</span></label>
+              <input
+                id="modal-cc-expected-balance"
+                name="expectedBalance"
+                class="form-control"
+                placeholder="e.g. 245.50"
+              />
+              <div class="form-text">If provided, verifies that existing + imported transactions sum to this balance.</div>
+            </div>
+            <div class="form-check mb-0">
+              <input type="hidden" name="isCurrentPresent" value="1" />
+              <input
+                id="modal-cc-csv-is-current"
+                name="isCurrent"
+                type="checkbox"
+                value="true"
+                class="form-check-input"
+                checked
+              />
+              <label class="form-check-label small" for="modal-cc-csv-is-current">
+                File is current (update credit card sync timestamp)
+              </label>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-outline-secondary" data-on:click="@get('/finance/modal/close')">Cancel</button>
+            <button type="submit" class="btn btn-primary">Validate &amp; Review CSV</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>`;
+
+export const renderCreditCardSettingsModal = (
+  detail: CreditCardDetailData,
+): string => {
+  const { card, imports, institutions } = detail;
+  return `<div id="finance-modal-container">
+    <div class="hw-modal-backdrop" data-on:click="@get('/finance/modal/close')"></div>
+    <div class="modal d-block hw-modal-dialog-wrap" tabindex="-1" role="dialog" aria-modal="true">
+      <div class="modal-dialog modal-dialog-centered modal-lg">
+        <div class="modal-content shadow">
+          <div class="modal-header">
+            <h5 class="modal-title">Credit Card Settings — ${escapeHtml(card.name)}</h5>
+            <button type="button" class="btn-close" aria-label="Close" data-on:click="@get('/finance/modal/close')"></button>
+          </div>
+          <div class="modal-body">
+            <div class="card shadow-sm mb-3">
+              <div class="card-header bg-white fw-semibold">Set Current Balance</div>
+              <form
+                class="card-body"
+                method="POST"
+                action="/finance/credit-cards/${card.id}/reconcile-balance"
+              >
+                <label class="form-label small" for="reconcile-cc-balance">Actual Current Balance ($)</label>
+                <div class="input-group input-group-sm">
+                  <input
+                    id="reconcile-cc-balance"
+                    name="currentBalance"
+                    class="form-control"
+                    placeholder="e.g. 245.50"
+                    required
+                  />
+                  <button type="submit" class="btn btn-outline-primary">Update</button>
+                </div>
+                <div class="form-text">
+                  De facto balance before first transaction: <strong>${escapeHtml(formatCurrencyCents(card.openingBalanceCents))}</strong>
+                </div>
+              </form>
+            </div>
+
+            <div class="card shadow-sm mb-3">
+              <div class="card-header bg-white fw-semibold">Edit Credit Card Details</div>
+              <form class="card-body" data-on:submit__prevent="@post('/finance/credit-cards/${card.id}')">
+                <div class="row g-3">
+                  <div class="col-md-5">
+                    <label class="form-label" for="edit-cc-name">Card Name</label>
+                    <input id="edit-cc-name" class="form-control form-control-sm" data-bind:edit-cc-name required />
+                  </div>
+                  <div class="col-md-4">
+                    <label class="form-label" for="edit-cc-institution-id">Issuer / Institution</label>
+                    <select id="edit-cc-institution-id" class="form-select form-select-sm" data-bind:edit-cc-institution-id required>
+                      ${institutions
+                        .map(
+                          (inst) =>
+                            `<option value="${inst.id}"${inst.id === card.institutionId ? " selected" : ""}>${escapeHtml(inst.name)}</option>`,
+                        )
+                        .join("")}
+                    </select>
+                  </div>
+                  <div class="col-md-3">
+                    <label class="form-label" for="edit-cc-last-four">Last 4 Digits</label>
+                    <input id="edit-cc-last-four" class="form-control form-control-sm font-monospace" maxlength="4" pattern="[0-9]{4}" data-bind:edit-cc-last-four required />
+                  </div>
+                </div>
+                <div class="mt-3 text-end">
+                  <button type="submit" class="btn btn-primary btn-sm">Save Credit Card</button>
+                </div>
+              </form>
+            </div>
+
+            ${renderCreditCardRecentImportsCard(card.id, imports)}
+
+            <div class="card border-danger-subtle shadow-sm">
+              <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                  <h2 class="h6 text-danger fw-semibold mb-0">Delete Credit Card</h2>
+                  <div class="small text-muted">Permanently removes this credit card and all of its transaction history.</div>
+                </div>
+                <form method="POST" action="/finance/credit-cards/${card.id}/delete" class="m-0">
+                  <button type="submit" class="btn btn-outline-danger btn-sm">Delete Credit Card</button>
+                </form>
+              </div>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-outline-secondary" data-on:click="@get('/finance/modal/close')">Close</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+};
+
 export const renderCreditCardDetailPage = (params: {
   readonly detail: CreditCardDetailData;
   readonly user: AuthenticatedPrincipal | null;
@@ -386,11 +597,13 @@ export const renderCreditCardDetailPage = (params: {
   readonly now?: Date;
 }): string => {
   const now = params.now ?? new Date();
-  const { card, transactions, imports, categories } = params.detail;
+  const { card, transactions, categories, linkedTransactionIds } =
+    params.detail;
 
   const initialSignals = JSON.stringify({
     editCcName: card.name,
-    editCcIssuer: card.issuer,
+    editCcInstitutionId:
+      card.institutionId !== null ? String(card.institutionId) : "",
     editCcLastFour: card.lastFourDigits,
     ccTxnCardId: String(card.id),
     ccTxnDirection: "debit",
@@ -416,78 +629,7 @@ export const renderCreditCardDetailPage = (params: {
           : renderFinanceAlert("none")
       }
       ${renderCreditCardHeaderCard(card, now)}
-
-      <div class="row g-4">
-        <div class="col-lg-8">
-          ${renderCreditCardTransactionsTable(card.id, transactions, categories)}
-        </div>
-        <div class="col-lg-4">
-          <div class="card shadow-sm mb-3">
-            <div class="card-header bg-white fw-semibold">Import Credit Card CSV</div>
-            <form
-              class="card-body"
-              method="POST"
-              action="/finance/credit-cards/${card.id}/import-csv"
-              enctype="multipart/form-data"
-            >
-              <div class="mb-3">
-                <label class="form-label" for="cc-csv-file">CSV File</label>
-                <input
-                  id="cc-csv-file"
-                  name="file"
-                  type="file"
-                  accept=".csv,text/csv"
-                  class="form-control form-control-sm"
-                  required
-                />
-                <div class="form-text">
-                  Expected header: <code>Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit</code>
-                </div>
-              </div>
-              <div class="mb-3">
-                <label class="form-label" for="cc-expected-balance">Current Balance ($) <span class="text-muted small">(for validation)</span></label>
-                <input
-                  id="cc-expected-balance"
-                  name="expectedBalance"
-                  class="form-control form-control-sm"
-                  placeholder="Optional, e.g. 245.50"
-                />
-                <div class="form-text">If provided, verifies that existing + imported transactions sum to this balance.</div>
-              </div>
-              <button type="submit" class="btn btn-outline-primary w-100">Validate &amp; Review CSV</button>
-            </form>
-          </div>
-          ${renderCreditCardRecentImportsCard(card.id, imports)}
-          <div class="card shadow-sm mb-3">
-            <div class="card-header bg-white fw-semibold">Edit Credit Card Details</div>
-            <form class="card-body" data-on:submit__prevent="@post('/finance/credit-cards/${card.id}')">
-              <div class="mb-3">
-                <label class="form-label" for="edit-cc-name">Card Name</label>
-                <input id="edit-cc-name" class="form-control" data-bind:edit-cc-name required />
-              </div>
-              <div class="mb-3">
-                <label class="form-label" for="edit-cc-issuer">Issuer</label>
-                <input id="edit-cc-issuer" class="form-control" data-bind:edit-cc-issuer required />
-              </div>
-              <div class="mb-3">
-                <label class="form-label" for="edit-cc-last-four">Last 4 Digits</label>
-                <input id="edit-cc-last-four" class="form-control font-monospace" maxlength="4" pattern="[0-9]{4}" data-bind:edit-cc-last-four required />
-              </div>
-              <button type="submit" class="btn btn-primary w-100">Save Credit Card</button>
-            </form>
-          </div>
-          <div class="card border-danger-subtle shadow-sm">
-            <div class="card-body">
-              <h2 class="h6 text-danger fw-semibold">Danger Zone</h2>
-              <p class="small text-muted mb-3">Deleting this credit card permanently removes all of its transaction history.</p>
-              <form method="POST" action="/finance/credit-cards/${card.id}/delete">
-                <button type="submit" class="btn btn-outline-danger btn-sm w-100">Delete Credit Card</button>
-              </form>
-            </div>
-          </div>
-        </div>
-      </div>
-
+      ${renderCreditCardTransactionsTable(card.id, transactions, categories, linkedTransactionIds)}
       ${renderEmptyFinanceModal()}
     </div>`,
   });
@@ -502,6 +644,7 @@ export const renderStagedCreditCardImportWorkspace = (
     card,
     rows,
     duplicates,
+    selfTransfers,
     pendingDuplicateCount,
     keptRowCount,
     droppedRowCount,
@@ -660,6 +803,73 @@ export const renderStagedCreditCardImportWorkspace = (
           </div>
         </div>`;
 
+  const activeSelfTransfers = selfTransfers.filter(
+    (item) => item.row.decision !== "drop",
+  );
+  const selfTransferSection =
+    activeSelfTransfers.length === 0
+      ? ""
+      : `<div class="card shadow-sm mb-4 border-info-subtle">
+          <div class="card-header bg-white d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <span class="fw-semibold">Matching Bank Transfers (${activeSelfTransfers.length})</span>
+            <span class="badge text-bg-info-subtle text-info-emphasis border border-info-subtle">Auto-link via self_transfers</span>
+          </div>
+          <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+              <thead class="table-light">
+                <tr>
+                  <th>CSV Row</th>
+                  <th>Date</th>
+                  <th>Description</th>
+                  <th class="text-end">Amount</th>
+                  <th>Matching Bank Debit</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${activeSelfTransfers
+                  .map(({ row, candidates }) => {
+                    const linkCell =
+                      candidates.length === 0
+                        ? `<span class="text-muted small">No matching bank debit found</span>`
+                        : candidates
+                            .map((cand) => {
+                              const isLinked =
+                                row.linkedTransactionId === cand.transactionId;
+                              return `<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-1">
+                                <span class="small">
+                                  <strong>${escapeHtml(cand.sourceName)}</strong>: ${escapeHtml(cand.description || "(No description)")}
+                                  <span class="text-muted font-monospace">(#${cand.transactionId})</span>
+                                </span>
+                                ${
+                                  isLinked
+                                    ? `<button
+                                        type="button"
+                                        class="btn btn-outline-secondary btn-sm py-0 px-2"
+                                        data-on:click="@post('${stageBase}/rows/${row.id}/self-transfer')"
+                                      >Unlink</button>`
+                                    : `<button
+                                        type="button"
+                                        class="btn btn-outline-info btn-sm py-0 px-2"
+                                        data-on:click="@post('${stageBase}/rows/${row.id}/self-transfer?linkedTransactionId=${cand.transactionId}')"
+                                      >Link</button>`
+                                }
+                              </div>`;
+                            })
+                            .join("");
+                    return `<tr>
+                      <td class="text-muted small">#${row.csvRowNumber}</td>
+                      <td class="text-nowrap small">${escapeHtml(formatDisplayDateTime(row.date))}</td>
+                      <td class="small fw-medium">${escapeHtml(row.description || "—")}</td>
+                      <td class="text-end small fw-semibold text-success">${escapeHtml(formatSignedCurrencyCents(row.amountCents))}</td>
+                      <td>${linkCell}</td>
+                    </tr>`;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>`;
+
   const hasValidationErrors = pendingDuplicateCount > 0 || !bv.isBalanced;
 
   return `<div id="staging-review-workspace">
@@ -705,6 +915,7 @@ export const renderStagedCreditCardImportWorkspace = (
     </div>
 
     ${duplicateSection}
+    ${selfTransferSection}
 
     <div class="card shadow-sm">
       <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-3">
@@ -719,10 +930,38 @@ export const renderStagedCreditCardImportWorkspace = (
           </form>
           ${
             !hasValidationErrors
-              ? `<form method="POST" action="${stageBase}/commit" class="m-0">
+              ? `<form method="POST" action="${stageBase}/commit" class="d-flex flex-wrap align-items-center gap-3 m-0">
+                  <div class="form-check m-0">
+                    <input type="hidden" name="isCurrentPresent" value="1" />
+                    <input
+                      id="cc-stage-is-current"
+                      name="isCurrent"
+                      type="checkbox"
+                      value="true"
+                      class="form-check-input"
+                      ${staging.isCurrent ? "checked" : ""}
+                    />
+                    <label class="form-check-label small" for="cc-stage-is-current">
+                      Is current (update sync timestamp)
+                    </label>
+                  </div>
                   <button type="submit" class="btn btn-primary">Confirm &amp; Import (${keptRowCount} ${keptRowCount === 1 ? "row" : "rows"})</button>
                 </form>`
               : `<form method="POST" action="${stageBase}/commit" class="d-flex flex-wrap align-items-center gap-2 m-0">
+                  <div class="form-check me-2">
+                    <input type="hidden" name="isCurrentPresent" value="1" />
+                    <input
+                      id="cc-stage-force-is-current"
+                      name="isCurrent"
+                      type="checkbox"
+                      value="true"
+                      class="form-check-input"
+                      ${staging.isCurrent ? "checked" : ""}
+                    />
+                    <label class="form-check-label small" for="cc-stage-force-is-current">
+                      Is current
+                    </label>
+                  </div>
                   <div class="form-check me-2">
                     <input
                       id="cc-force-upload"

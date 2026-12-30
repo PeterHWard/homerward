@@ -8,13 +8,20 @@ import {
   type ParsedCsvTransaction,
 } from "./csv.js";
 import {
+  type AccountDiagnosisResult,
+  type AccountRepairCard,
+  type AccountRepairIssue,
   type AccountSummary,
   type AccountViewModel,
+  type AdjustmentTransactionRecord,
+  type BalanceDiscrepancyPair,
   type BalanceValidationSummary,
+  type BankTransactionType,
   buildDashboardSummary,
   type CreateAccountInput,
   type CreateCreditCardInput,
   type CreateCreditCardTransactionInput,
+  type CreateInstitutionInput,
   type CreateTransactionInput,
   type CreditCardBalanceValidationSummary,
   type CreditCardImportRecord,
@@ -31,20 +38,27 @@ import {
   type ImportCreditCardCsvResult,
   type ImportCsvInput,
   type ImportCsvResult,
+  type InstitutionRecord,
+  type InstitutionSummary,
   type MisalignedTransactionInfo,
   normalizeIsoTimestamp,
   normalizeLastFour,
+  type RepairTimelineEntry,
   parseAccountType,
   parseDollarsToCents,
   parseTimestampMs,
+  type SelfTransferCandidate,
+  type SelfTransferRecord,
   type StagedCreditCardDuplicateReviewItem,
   type StagedCreditCardImportRecord,
   type StagedCreditCardImportReviewData,
   type StagedCreditCardImportRowRecord,
+  type StagedCreditCardSelfTransferReviewItem,
   type StagedDuplicateReviewItem,
   type StagedImportRecord,
   type StagedImportReviewData,
   type StagedImportRowRecord,
+  type StagedSelfTransferReviewItem,
   toAccountViewModel,
   toCreditCardViewModel,
   type TransactionImportRecord,
@@ -52,6 +66,7 @@ import {
   type TransactionWithRunningBalance,
   type UpdateAccountInput,
   type UpdateCreditCardInput,
+  type UpdateInstitutionInput,
   withCreditCardRunningBalances,
   withRunningBalances,
 } from "./domain.js";
@@ -60,6 +75,7 @@ import {
   computeWeeklyExpensesVsBalance,
   type ExpensesReportData,
   type ExpensesReportFilter,
+  isSuspectedBankSelfTransferText,
   type WeeklyExpensesVsBalanceSeries,
 } from "./expenses.js";
 import { FinanceRepository } from "./repository.js";
@@ -69,6 +85,8 @@ export interface AccountDetailData {
   readonly transactions: ReadonlyArray<TransactionWithRunningBalance>;
   readonly imports: ReadonlyArray<TransactionImportRecord>;
   readonly categories: ReadonlyArray<string>;
+  readonly linkedTransactionIds: ReadonlySet<number>;
+  readonly institutions: ReadonlyArray<InstitutionSummary>;
 }
 
 export interface CreditCardDetailData {
@@ -76,9 +94,77 @@ export interface CreditCardDetailData {
   readonly transactions: ReadonlyArray<CreditCardTransactionWithRunningBalance>;
   readonly imports: ReadonlyArray<CreditCardImportRecord>;
   readonly categories: ReadonlyArray<string>;
+  readonly linkedTransactionIds: ReadonlySet<number>;
+  readonly institutions: ReadonlyArray<InstitutionSummary>;
+}
+
+export interface UnifiedTransactionGridItem {
+  readonly transactionId: number;
+  readonly rowId: number;
+  readonly sourceType: "bank" | "credit_card";
+  readonly sourceId: number;
+  readonly sourceName: string;
+  readonly date: string; // YYYY-MM-DD
+  readonly rawOccurredAt: string;
+  readonly postedDate: string | null;
+  readonly description: string;
+  readonly notes: string;
+  readonly amountCents: number;
+  readonly category: string | null;
+  readonly transactionType: BankTransactionType | "charge" | "adjustment";
+  readonly canEditType: boolean;
+  readonly canEditCategory: boolean;
+  readonly isLinked: boolean;
+  readonly linkedTransactionId: number | null;
+  readonly datasource: string;
+  readonly runningBalanceCents: number;
+}
+
+export interface UnifiedTransactionsGridData {
+  readonly items: ReadonlyArray<UnifiedTransactionGridItem>;
+  readonly startingBalanceCents: number;
+  readonly computedEndingBalanceCents: number;
+  readonly postRangeBalanceCents: number;
+  readonly balanceDeltaCents: number;
+}
+
+export interface TransactionDetailModalData {
+  readonly item: UnifiedTransactionGridItem;
+  readonly linkedTransfer: SelfTransferRecord | null;
+  readonly linkedCounterpart: SelfTransferCandidate | null;
+  readonly candidates: ReadonlyArray<SelfTransferCandidate>;
+  readonly categories: ReadonlyArray<string>;
+}
+
+export interface StagedAutoLinkPairView {
+  readonly id: number;
+  readonly from: SelfTransferCandidate;
+  readonly to: SelfTransferCandidate;
+  readonly description: string;
+  readonly dateDiffDays: number;
+  readonly vetoed: boolean;
+}
+
+export interface StagedAutoLinkReviewData {
+  readonly stagingId: string;
+  readonly pairs: ReadonlyArray<StagedAutoLinkPairView>;
+  readonly approvedCount: number;
+  readonly vetoedCount: number;
 }
 
 export interface FinanceServiceApi {
+  readonly listInstitutions: () => Effect.Effect<
+    ReadonlyArray<InstitutionSummary>,
+    FinanceError
+  >;
+  readonly createInstitution: (
+    input: CreateInstitutionInput,
+  ) => Effect.Effect<InstitutionRecord, FinanceError>;
+  readonly updateInstitution: (
+    id: number,
+    input: UpdateInstitutionInput,
+  ) => Effect.Effect<InstitutionRecord, FinanceError>;
+  readonly deleteInstitution: (id: number) => Effect.Effect<void, FinanceError>;
   readonly getDashboard: (options?: {
     readonly search?: string;
     readonly staleOnly?: boolean;
@@ -112,6 +198,15 @@ export interface FinanceServiceApi {
     transactionRowId: number,
     category: string | null,
   ) => Effect.Effect<TransactionRecord, FinanceError>;
+  readonly updateBankTransactionType: (
+    accountId: number,
+    transactionRowId: number,
+    transactionType: BankTransactionType,
+  ) => Effect.Effect<TransactionRecord, FinanceError>;
+  readonly listSelfTransfers: () => Effect.Effect<
+    ReadonlyArray<SelfTransferRecord>,
+    FinanceError
+  >;
   readonly importTransactionsCsv: (
     input: ImportCsvInput,
   ) => Effect.Effect<ImportCsvResult, FinanceError>;
@@ -131,14 +226,34 @@ export interface FinanceServiceApi {
     decision: "keep" | "drop",
     now?: Date,
   ) => Effect.Effect<StagedImportReviewData, FinanceError>;
+  readonly setStagedRowSelfTransfer: (
+    accountId: number,
+    stagingId: string,
+    rowId: number,
+    params: {
+      readonly transactionType: BankTransactionType;
+      readonly linkedTransactionId: number | null;
+    },
+    now?: Date,
+  ) => Effect.Effect<StagedImportReviewData, FinanceError>;
   readonly commitStagedImport: (
     accountId: number,
     stagingId: string,
     options?: {
       readonly allowBalanceMismatch?: boolean;
       readonly forceUpload?: boolean;
+      readonly isCurrent?: boolean;
     },
   ) => Effect.Effect<ImportCsvResult, FinanceError>;
+  readonly markAccountSynced: (
+    accountId: number,
+    now?: Date,
+  ) => Effect.Effect<AccountViewModel, FinanceError>;
+  readonly reconcileAccountBalance: (
+    accountId: number,
+    targetBalanceDollars: string,
+    now?: Date,
+  ) => Effect.Effect<AccountViewModel, FinanceError>;
   readonly cancelStagedImport: (
     accountId: number,
     stagingId: string,
@@ -197,14 +312,31 @@ export interface FinanceServiceApi {
     decision: "keep" | "drop",
     now?: Date,
   ) => Effect.Effect<StagedCreditCardImportReviewData, FinanceError>;
+  readonly setStagedCreditCardRowSelfTransfer: (
+    creditCardId: number,
+    stagingId: string,
+    rowId: number,
+    linkedTransactionId: number | null,
+    now?: Date,
+  ) => Effect.Effect<StagedCreditCardImportReviewData, FinanceError>;
   readonly commitStagedCreditCardImport: (
     creditCardId: number,
     stagingId: string,
     options?: {
       readonly allowBalanceMismatch?: boolean;
       readonly forceUpload?: boolean;
+      readonly isCurrent?: boolean;
     },
   ) => Effect.Effect<ImportCreditCardCsvResult, FinanceError>;
+  readonly markCreditCardSynced: (
+    creditCardId: number,
+    now?: Date,
+  ) => Effect.Effect<CreditCardViewModel, FinanceError>;
+  readonly reconcileCreditCardBalance: (
+    creditCardId: number,
+    targetBalanceDollars: string,
+    now?: Date,
+  ) => Effect.Effect<CreditCardViewModel, FinanceError>;
   readonly cancelStagedCreditCardImport: (
     creditCardId: number,
     stagingId: string,
@@ -223,6 +355,91 @@ export interface FinanceServiceApi {
     filter: ExpensesReportFilter,
     now?: Date,
   ) => Effect.Effect<ExpensesReportData, FinanceError>;
+
+  // --- Unified Transactions Grid & Modal ---
+  readonly getUnifiedTransactionsGrid: (options?: {
+    readonly search?: string;
+    readonly from?: string;
+    readonly to?: string;
+  }) => Effect.Effect<UnifiedTransactionsGridData, FinanceError>;
+  readonly listAllUnifiedTransactions: (options?: {
+    readonly search?: string;
+    readonly from?: string;
+    readonly to?: string;
+  }) => Effect.Effect<ReadonlyArray<UnifiedTransactionGridItem>, FinanceError>;
+  readonly getTransactionModalDetail: (
+    transactionId: number,
+  ) => Effect.Effect<TransactionDetailModalData, FinanceError>;
+  readonly updateTransactionFromModal: (
+    transactionId: number,
+    params: {
+      readonly transactionType?: BankTransactionType;
+      readonly expensePrimaryCategory?: string | null;
+      readonly linkedTransactionId?: number | null;
+      readonly transferDescription?: string;
+    },
+  ) => Effect.Effect<TransactionDetailModalData, FinanceError>;
+
+  // --- Retroactive Auto-Link Self-Transfers ---
+  readonly stageAutoLinkSelfTransfers: () => Effect.Effect<
+    StagedAutoLinkReviewData,
+    FinanceError
+  >;
+  readonly getStagedAutoLinkReview: (
+    stagingId: string,
+  ) => Effect.Effect<StagedAutoLinkReviewData, FinanceError>;
+  readonly setStagedAutoLinkVeto: (
+    stagingId: string,
+    rowId: number,
+    vetoed: boolean,
+  ) => Effect.Effect<StagedAutoLinkReviewData, FinanceError>;
+  readonly commitStagedAutoLinks: (
+    stagingId: string,
+  ) => Effect.Effect<
+    { readonly linkedCount: number; readonly vetoedCount: number },
+    FinanceError
+  >;
+  readonly cancelStagedAutoLinks: (
+    stagingId: string,
+  ) => Effect.Effect<void, FinanceError>;
+  readonly listImportedFilenames: () => Effect.Effect<
+    ReadonlyArray<{ readonly filename: string; readonly count: number }>,
+    FinanceError
+  >;
+  readonly deleteTransactionsByFilename: (
+    filename: string,
+  ) => Effect.Effect<{ readonly deletedCount: number }, FinanceError>;
+  readonly bulkCategorizeTransactions: (
+    transactionIds: ReadonlyArray<number>,
+    category: string | null,
+  ) => Effect.Effect<{ readonly updatedCount: number }, FinanceError>;
+
+  // --- Transaction Repair ---
+  readonly getTransactionRepairOverview: () => Effect.Effect<
+    ReadonlyArray<AccountRepairCard>,
+    FinanceError
+  >;
+  readonly diagnoseAccountBalance: (
+    accountType: "bank" | "credit_card",
+    accountId: number,
+  ) => Effect.Effect<AccountDiagnosisResult, FinanceError>;
+  readonly insertCorrectiveTransaction: (params: {
+    readonly kind: "adjustment" | "bank" | "credit_card";
+    readonly accountType: "bank" | "credit_card";
+    readonly accountId: number;
+    readonly date: string;
+    readonly amountDollars: string;
+    readonly description: string;
+    readonly expensePrimaryCategory?: string | null;
+    readonly afterTransactionId?: number | null;
+    readonly beforeTransactionId?: number | null;
+  }) => Effect.Effect<{ readonly transactionId: number }, FinanceError>;
+  readonly swapTransactionSortOrder: (params: {
+    readonly accountType: "bank" | "credit_card";
+    readonly accountId: number;
+    readonly firstTransactionId: number;
+    readonly secondTransactionId: number;
+  }) => Effect.Effect<boolean, FinanceError>;
 }
 
 export class FinanceService extends Context.Tag("FinanceService")<
@@ -306,6 +523,7 @@ const computeExistingBalanceWarning = (
   existingTransactions: ReadonlyArray<TransactionRecord>,
   rows: ReadonlyArray<StagedImportRowRecord>,
   existingBalanceCents: number,
+  openingBalanceCents: number,
 ): ExistingBalanceWarning | null => {
   if (existingTransactions.length === 0) return null;
   const rowsWithBal = rows.filter((r) => r.currentBalanceCents !== null);
@@ -349,7 +567,7 @@ const computeExistingBalanceWarning = (
   if (!refRow || refRow.currentBalanceCents === null) return null;
 
   const refMs = parseTimestampMs(refRow.occurredAt);
-  let existingSumAtRef = 0;
+  let existingSumAtRef = openingBalanceCents;
   for (const txn of existingTransactions) {
     if (parseTimestampMs(txn.occurredAt) <= refMs) {
       existingSumAtRef += txn.amountCents;
@@ -372,11 +590,12 @@ const computeExistingBalanceWarning = (
 const findOldestMisalignedTransaction = (params: {
   readonly existingTransactions: ReadonlyArray<TransactionRecord>;
   readonly rows: ReadonlyArray<StagedImportRowRecord>;
+  readonly openingBalanceCents: number;
   readonly seededOpeningBalanceCents: number | null;
 }): MisalignedTransactionInfo | null => {
   type LedgerEntry = {
     readonly dateMs: number;
-    readonly sourceOrder: number; // 0 = seed, 1 = existing, 2 = csv
+    readonly sourceOrder: number; // 1 = existing, 2 = csv
     readonly tieBreaker: number;
     readonly amountCents: number;
     readonly csvRow: StagedImportRowRecord | null;
@@ -384,16 +603,6 @@ const findOldestMisalignedTransaction = (params: {
 
   const keptRows = params.rows.filter((r) => r.decision === "keep");
   const entries: LedgerEntry[] = [];
-
-  if (params.seededOpeningBalanceCents !== null && keptRows.length > 0) {
-    entries.push({
-      dateMs: parseTimestampMs(keptRows[0]!.occurredAt),
-      sourceOrder: 0,
-      tieBreaker: 0,
-      amountCents: params.seededOpeningBalanceCents,
-      csvRow: null,
-    });
-  }
 
   for (const txn of params.existingTransactions) {
     entries.push({
@@ -421,7 +630,8 @@ const findOldestMisalignedTransaction = (params: {
     return a.tieBreaker - b.tieBreaker;
   });
 
-  let running = 0;
+  let running =
+    params.openingBalanceCents + (params.seededOpeningBalanceCents ?? 0);
   for (const entry of entries) {
     running += entry.amountCents;
     if (entry.csvRow && entry.csvRow.currentBalanceCents !== null) {
@@ -442,29 +652,208 @@ const findOldestMisalignedTransaction = (params: {
   return null;
 };
 
+const SELF_TRANSFER_DATE_WINDOW_DAYS = 3;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+const dateDiffDays = (ymdA: string, ymdB: string): number => {
+  const a = parseTimestampMs(ymdA);
+  const b = parseTimestampMs(ymdB);
+  if (Number.isNaN(a) || Number.isNaN(b)) return Number.POSITIVE_INFINITY;
+  return Math.round(Math.abs(a - b) / MS_PER_DAY);
+};
+
+const findBankSelfTransferCandidates = (params: {
+  readonly accountId: number;
+  readonly occurredAt: string;
+  readonly amountCents: number;
+  readonly allBankTransactions: ReadonlyArray<TransactionRecord>;
+  readonly allCreditCardTransactions: ReadonlyArray<CreditCardTransactionRecord>;
+  readonly accountMap: ReadonlyMap<number, AccountSummary>;
+  readonly cardMap: ReadonlyMap<number, CreditCardSummary>;
+}): ReadonlyArray<SelfTransferCandidate> => {
+  const targetDate = toDateKey(params.occurredAt);
+  const absAmount = Math.abs(params.amountCents);
+  if (absAmount === 0) return [];
+
+  const scored: Array<{
+    readonly diffDays: number;
+    readonly candidate: SelfTransferCandidate;
+  }> = [];
+
+  if (params.amountCents < 0) {
+    // Bank debit: can match a credit in another bank account OR a payment credit on a credit card
+    for (const bt of params.allBankTransactions) {
+      if (bt.accountId === params.accountId) continue;
+      if (bt.amountCents !== absAmount) continue;
+      const d = toDateKey(bt.occurredAt);
+      const diff = dateDiffDays(d, targetDate);
+      if (diff > SELF_TRANSFER_DATE_WINDOW_DAYS) continue;
+      const acct = params.accountMap.get(bt.accountId);
+      scored.push({
+        diffDays: diff,
+        candidate: {
+          transactionId: bt.transactionId,
+          sourceType: "bank",
+          sourceId: bt.accountId,
+          sourceName: acct
+            ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+            : `Account #${bt.accountId}`,
+          date: d,
+          amountCents: bt.amountCents,
+          description: bt.description,
+        },
+      });
+    }
+    for (const ct of params.allCreditCardTransactions) {
+      // Credit card payment/credit is negative amountCents (money transferred TO a credit card)
+      if (ct.amountCents !== -absAmount) continue;
+      const d = toDateKey(ct.date);
+      const diff = dateDiffDays(d, targetDate);
+      if (diff > SELF_TRANSFER_DATE_WINDOW_DAYS) continue;
+      const card = params.cardMap.get(ct.creditCardId);
+      scored.push({
+        diffDays: diff,
+        candidate: {
+          transactionId: ct.transactionId,
+          sourceType: "credit_card",
+          sourceId: ct.creditCardId,
+          sourceName: card
+            ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+            : `Card #${ct.creditCardId}`,
+          date: d,
+          amountCents: ct.amountCents,
+          description: ct.description,
+        },
+      });
+    }
+  } else if (params.amountCents > 0) {
+    // Bank credit: can match a debit in another bank account (money never transfers FROM a credit card)
+    for (const bt of params.allBankTransactions) {
+      if (bt.accountId === params.accountId) continue;
+      if (bt.amountCents !== -absAmount) continue;
+      const d = toDateKey(bt.occurredAt);
+      const diff = dateDiffDays(d, targetDate);
+      if (diff > SELF_TRANSFER_DATE_WINDOW_DAYS) continue;
+      const acct = params.accountMap.get(bt.accountId);
+      scored.push({
+        diffDays: diff,
+        candidate: {
+          transactionId: bt.transactionId,
+          sourceType: "bank",
+          sourceId: bt.accountId,
+          sourceName: acct
+            ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+            : `Account #${bt.accountId}`,
+          date: d,
+          amountCents: bt.amountCents,
+          description: bt.description,
+        },
+      });
+    }
+  }
+
+  return scored
+    .sort((a, b) => a.diffDays - b.diffDays)
+    .map((s) => s.candidate);
+};
+
+const findCreditCardSelfTransferCandidates = (params: {
+  readonly date: string;
+  readonly amountCents: number;
+  readonly allBankTransactions: ReadonlyArray<TransactionRecord>;
+  readonly accountMap: ReadonlyMap<number, AccountSummary>;
+}): ReadonlyArray<SelfTransferCandidate> => {
+  // Money can only be transferred TO a credit card (i.e. credit card payment/credit, amountCents < 0)
+  if (params.amountCents >= 0) return [];
+  const targetDate = toDateKey(params.date);
+  const scored: Array<{
+    readonly diffDays: number;
+    readonly candidate: SelfTransferCandidate;
+  }> = [];
+
+  for (const bt of params.allBankTransactions) {
+    if (bt.amountCents !== params.amountCents) continue; // both negative, same absolute amount
+    const d = toDateKey(bt.occurredAt);
+    const diff = dateDiffDays(d, targetDate);
+    if (diff > SELF_TRANSFER_DATE_WINDOW_DAYS) continue;
+    const acct = params.accountMap.get(bt.accountId);
+    scored.push({
+      diffDays: diff,
+      candidate: {
+        transactionId: bt.transactionId,
+        sourceType: "bank",
+        sourceId: bt.accountId,
+        sourceName: acct
+          ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+          : `Account #${bt.accountId}`,
+        date: d,
+        amountCents: bt.amountCents,
+        description: bt.description,
+      },
+    });
+  }
+
+  return scored
+    .sort((a, b) => a.diffDays - b.diffDays)
+    .map((s) => s.candidate);
+};
+
+const creditCardRowDateKeys = (txn: {
+  readonly date: string;
+  readonly postedDate?: string | null;
+  readonly amountCents: number;
+}): ReadonlyArray<string> => {
+  const keys = [
+    dateAmountKey({ occurredAt: txn.date, amountCents: txn.amountCents }),
+  ];
+  if (txn.postedDate) {
+    const postedKey = dateAmountKey({
+      occurredAt: txn.postedDate,
+      amountCents: txn.amountCents,
+    });
+    if (postedKey !== keys[0]) {
+      keys.push(postedKey);
+    }
+  }
+  return keys;
+};
+
 const buildStagedCreditCardReviewData = (params: {
   readonly staging: StagedCreditCardImportRecord;
   readonly rows: ReadonlyArray<StagedCreditCardImportRowRecord>;
   readonly cardSummary: CreditCardSummary;
   readonly existingTransactions: ReadonlyArray<CreditCardTransactionRecord>;
+  readonly allBankTransactions: ReadonlyArray<TransactionRecord>;
+  readonly accounts: ReadonlyArray<AccountSummary>;
   readonly now: Date;
 }): StagedCreditCardImportReviewData => {
-  const { staging, rows, cardSummary, existingTransactions, now } = params;
+  const {
+    staging,
+    rows,
+    cardSummary,
+    existingTransactions,
+    allBankTransactions,
+    accounts,
+    now,
+  } = params;
 
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const existingByKey = new Map<string, CreditCardTransactionRecord[]>();
-  let existingBalanceCents = 0;
+  let existingBalanceCents = cardSummary.openingBalanceCents;
   for (const txn of existingTransactions) {
     existingBalanceCents += txn.amountCents;
-    const key = dateAmountKey({ occurredAt: txn.date, amountCents: txn.amountCents });
-    const list = existingByKey.get(key);
-    if (list) {
-      list.push(txn);
-    } else {
-      existingByKey.set(key, [txn]);
+    for (const key of creditCardRowDateKeys(txn)) {
+      const list = existingByKey.get(key);
+      if (list) {
+        list.push(txn);
+      } else {
+        existingByKey.set(key, [txn]);
+      }
     }
   }
 
   const duplicates: StagedCreditCardDuplicateReviewItem[] = [];
+  const selfTransfers: StagedCreditCardSelfTransferReviewItem[] = [];
   let pendingDuplicateCount = 0;
   let keptRowCount = 0;
   let droppedRowCount = 0;
@@ -479,15 +868,33 @@ const buildStagedCreditCardReviewData = (params: {
       mismatchedCardNoCount += 1;
     }
     if (row.isSuspectedDuplicate) {
+      const seenIds = new Set<number>();
+      const matchingExisting: CreditCardTransactionRecord[] = [];
+      for (const key of creditCardRowDateKeys(row)) {
+        for (const match of existingByKey.get(key) ?? []) {
+          if (!seenIds.has(match.id)) {
+            seenIds.add(match.id);
+            matchingExisting.push(match);
+          }
+        }
+      }
       duplicates.push({
         row,
-        matchingExisting:
-          existingByKey.get(
-            dateAmountKey({ occurredAt: row.date, amountCents: row.amountCents }),
-          ) ?? [],
+        matchingExisting,
       });
       if (row.decision === "pending") {
         pendingDuplicateCount += 1;
+      }
+    }
+    if (row.amountCents < 0) {
+      const candidates = findCreditCardSelfTransferCandidates({
+        date: row.date,
+        amountCents: row.amountCents,
+        allBankTransactions,
+        accountMap,
+      });
+      if (row.isSuspectedSelfTransfer || candidates.length > 0) {
+        selfTransfers.push({ row, candidates });
       }
     }
     if (row.decision === "keep") {
@@ -519,6 +926,7 @@ const buildStagedCreditCardReviewData = (params: {
     card: toCreditCardViewModel(cardSummary, now),
     rows,
     duplicates,
+    selfTransfers,
     pendingDuplicateCount,
     keptRowCount,
     droppedRowCount,
@@ -526,9 +934,32 @@ const buildStagedCreditCardReviewData = (params: {
   };
 };
 
-const validateCreditCardFields = (input: {
+const validateInstitutionInput = (input: {
   readonly name: string;
-  readonly issuer: string;
+  readonly loginUrl?: string;
+}) =>
+  Effect.gen(function* () {
+    const name = input.name.trim();
+    if (!name) {
+      return yield* Effect.fail(
+        new FinanceValidationError({ message: "Institution name is required." }),
+      );
+    }
+    const loginUrl = (input.loginUrl ?? "").trim();
+    if (loginUrl.length > 0) {
+      if (!/^https?:\/\/\S+$/i.test(loginUrl)) {
+        return yield* Effect.fail(
+          new FinanceValidationError({
+            message: "Login URL must start with http:// or https://.",
+          }),
+        );
+      }
+    }
+    return { name, loginUrl };
+  });
+
+const validateCreditCardBaseFields = (input: {
+  readonly name: string;
   readonly lastFourDigits: string;
 }) =>
   Effect.gen(function* () {
@@ -536,12 +967,6 @@ const validateCreditCardFields = (input: {
     if (!name) {
       return yield* Effect.fail(
         new FinanceValidationError({ message: "Credit card name is required." }),
-      );
-    }
-    const issuer = input.issuer.trim();
-    if (!issuer) {
-      return yield* Effect.fail(
-        new FinanceValidationError({ message: "Card issuer is required." }),
       );
     }
     const lastFourDigits = normalizeLastFour(input.lastFourDigits);
@@ -552,7 +977,7 @@ const validateCreditCardFields = (input: {
         }),
       );
     }
-    return { name, issuer, lastFourDigits };
+    return { name, lastFourDigits };
   });
 
 const buildStagedReviewData = (params: {
@@ -560,12 +985,29 @@ const buildStagedReviewData = (params: {
   readonly rows: ReadonlyArray<StagedImportRowRecord>;
   readonly accountSummary: AccountSummary;
   readonly existingTransactions: ReadonlyArray<TransactionRecord>;
+  readonly allBankTransactions: ReadonlyArray<TransactionRecord>;
+  readonly allCreditCardTransactions: ReadonlyArray<CreditCardTransactionRecord>;
+  readonly accounts: ReadonlyArray<AccountSummary>;
+  readonly creditCards: ReadonlyArray<CreditCardSummary>;
   readonly now: Date;
 }): StagedImportReviewData => {
-  const { staging, rows, accountSummary, existingTransactions, now } = params;
+  const {
+    staging,
+    rows,
+    accountSummary,
+    existingTransactions,
+    allBankTransactions,
+    allCreditCardTransactions,
+    accounts,
+    creditCards,
+    now,
+  } = params;
+
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  const cardMap = new Map(creditCards.map((c) => [c.id, c]));
 
   const existingByKey = new Map<string, TransactionRecord[]>();
-  let existingBalanceCents = 0;
+  let existingBalanceCents = accountSummary.openingBalanceCents;
   for (const txn of existingTransactions) {
     existingBalanceCents += txn.amountCents;
     const key = dateAmountKey(txn);
@@ -578,6 +1020,7 @@ const buildStagedReviewData = (params: {
   }
 
   const duplicates: StagedDuplicateReviewItem[] = [];
+  const selfTransfers: StagedSelfTransferReviewItem[] = [];
   let pendingDuplicateCount = 0;
   let keptRowCount = 0;
   let droppedRowCount = 0;
@@ -593,6 +1036,18 @@ const buildStagedReviewData = (params: {
         pendingDuplicateCount += 1;
       }
     }
+    const candidates = findBankSelfTransferCandidates({
+      accountId: staging.accountId,
+      occurredAt: row.occurredAt,
+      amountCents: row.amountCents,
+      allBankTransactions,
+      allCreditCardTransactions,
+      accountMap,
+      cardMap,
+    });
+    if (row.isSuspectedSelfTransfer || candidates.length > 0) {
+      selfTransfers.push({ row, candidates });
+    }
     if (row.decision === "keep") {
       keptRowCount += 1;
       keptCsvSumCents += row.amountCents;
@@ -605,6 +1060,7 @@ const buildStagedReviewData = (params: {
   if (
     staging.seedOpeningBalance &&
     existingTransactions.length === 0 &&
+    accountSummary.openingBalanceCents === 0 &&
     keptRowCount > 0
   ) {
     const oldestKept = rows.find((r) => r.decision === "keep");
@@ -653,11 +1109,13 @@ const buildStagedReviewData = (params: {
     existingTransactions,
     rows,
     existingBalanceCents,
+    accountSummary.openingBalanceCents,
   );
 
   const oldestMisalignedTransaction = findOldestMisalignedTransaction({
     existingTransactions,
     rows,
+    openingBalanceCents: accountSummary.openingBalanceCents,
     seededOpeningBalanceCents,
   });
 
@@ -680,6 +1138,7 @@ const buildStagedReviewData = (params: {
     account: toAccountViewModel(accountSummary, now),
     rows,
     duplicates,
+    selfTransfers,
     pendingDuplicateCount,
     keptRowCount,
     droppedRowCount,
@@ -687,9 +1146,8 @@ const buildStagedReviewData = (params: {
   };
 };
 
-const validateAccountFields = (input: {
+const validateAccountBaseFields = (input: {
   readonly name: string;
-  readonly institutionName: string;
   readonly lastFour: string;
   readonly accountType: string;
 }) =>
@@ -698,14 +1156,6 @@ const validateAccountFields = (input: {
     if (!name) {
       return yield* Effect.fail(
         new FinanceValidationError({ message: "Account name is required." }),
-      );
-    }
-    const institutionName = input.institutionName.trim();
-    if (!institutionName) {
-      return yield* Effect.fail(
-        new FinanceValidationError({
-          message: "Bank / institution name is required.",
-        }),
       );
     }
     const lastFour = normalizeLastFour(input.lastFour);
@@ -724,15 +1174,200 @@ const validateAccountFields = (input: {
         }),
       );
     }
-    return { name, institutionName, lastFour, accountType };
+    return { name, lastFour, accountType };
   });
+
+const buildAccountDiagnosis = (
+  accountType: "bank" | "credit_card",
+  accountId: number,
+  name: string,
+  institutionName: string,
+  lastFour: string,
+  openingBalanceCents: number,
+  currentBalanceCents: number,
+  bankTxns: ReadonlyArray<TransactionRecord>,
+  ccTxns: ReadonlyArray<CreditCardTransactionRecord>,
+  adjs: ReadonlyArray<AdjustmentTransactionRecord>,
+): AccountDiagnosisResult => {
+  const timeline: RepairTimelineEntry[] = [
+    ...adjs.map((a) => ({
+      kind: "adjustment" as const,
+      isInitial: a.isInitial,
+      id: a.id,
+      transactionId: a.transactionId,
+      date: toDateKey(a.occurredAt),
+      sortOrder: a.sortOrder ?? 0,
+      description: a.description || (a.isInitial ? "Initial Balance Adjustment" : "Adjustment"),
+      amountCents: a.amountCents,
+      balanceCents: a.balanceCents,
+    })),
+    ...bankTxns.map((bt) => ({
+      kind: "bank" as const,
+      isInitial: false,
+      id: bt.id,
+      transactionId: bt.transactionId,
+      date: toDateKey(bt.occurredAt),
+      sortOrder: bt.sortOrder ?? 0,
+      description: bt.description,
+      amountCents: bt.amountCents,
+      balanceCents: bt.balanceCents,
+    })),
+    ...ccTxns.map((ct) => ({
+      kind: "credit_card" as const,
+      isInitial: false,
+      id: ct.id,
+      transactionId: ct.transactionId,
+      date: toDateKey(ct.date),
+      sortOrder: ct.sortOrder ?? 0,
+      description: ct.description,
+      amountCents: ct.amountCents,
+      balanceCents: ct.balanceCents,
+    })),
+  ].sort((a, b) => {
+    if (a.isInitial !== b.isInitial) return a.isInitial ? -1 : 1;
+    const d = a.date.localeCompare(b.date);
+    if (d !== 0) return d;
+    const s = a.sortOrder - b.sortOrder;
+    if (s !== 0) return s;
+    return a.transactionId - b.transactionId;
+  });
+
+  // Compute total from initial adjustment + all transactions (or openingBalanceCents if no initial row)
+  const hasInitialRow = timeline.some((e) => e.isInitial);
+  const computedBalanceCents =
+    (hasInitialRow ? 0 : openingBalanceCents) +
+    timeline.reduce((sum, e) => sum + e.amountCents, 0);
+
+  let latestStoredBalanceCents = openingBalanceCents;
+  for (let i = timeline.length - 1; i >= 0; i -= 1) {
+    const bal = timeline[i]!.balanceCents;
+    if (bal !== null) {
+      latestStoredBalanceCents = bal;
+      break;
+    }
+  }
+
+  const discrepancyPairs: BalanceDiscrepancyPair[] = [];
+  for (let i = 1; i < timeline.length; i += 1) {
+    const prev = timeline[i - 1]!;
+    const next = timeline[i]!;
+    if (prev.balanceCents === null || next.balanceCents === null) continue;
+    const expectedNextBalanceCents = prev.balanceCents + next.amountCents;
+    const gapCents = next.balanceCents - expectedNextBalanceCents;
+    if (gapCents !== 0) {
+      discrepancyPairs.push({
+        prev,
+        next,
+        expectedNextBalanceCents,
+        actualNextBalanceCents: next.balanceCents,
+        gapCents,
+        sameDate: !prev.isInitial && prev.date === next.date,
+      });
+    }
+  }
+
+  const deltaCents = latestStoredBalanceCents - computedBalanceCents;
+  const issues: AccountRepairIssue[] = [];
+  if (deltaCents !== 0 || discrepancyPairs.length > 0) {
+    const absDelta = (Math.abs(deltaCents) / 100).toFixed(2);
+    const sign = deltaCents >= 0 ? "+" : "-";
+    const summary =
+      deltaCents !== 0
+        ? `Computed transaction total differs from latest balance by ${sign}$${absDelta} (${discrepancyPairs.length} discontinuous pair${discrepancyPairs.length === 1 ? "" : "s"}).`
+        : `${discrepancyPairs.length} discontinuous transaction pair${discrepancyPairs.length === 1 ? "" : "s"} detected (net delta $0.00).`;
+    issues.push({
+      type: "unreconciled_balance",
+      title: "Unreconciled Balance",
+      summary,
+      deltaCents,
+      discrepancyPairCount: discrepancyPairs.length,
+    });
+  }
+
+  const card: AccountRepairCard = {
+    accountType,
+    accountId,
+    name,
+    institutionName,
+    lastFour,
+    currentBalanceCents,
+    computedBalanceCents,
+    latestStoredBalanceCents,
+    deltaCents,
+    transactionCount: bankTxns.length + ccTxns.length,
+    issues,
+  };
+
+  return {
+    card,
+    timeline,
+    discrepancyPairs,
+  };
+};
 
 export const FinanceServiceLive = Layer.effect(
   FinanceService,
   Effect.gen(function* () {
     const repo = yield* FinanceRepository;
 
+    const resolveInstitution = (params: {
+      readonly institutionId?: number;
+      readonly fallbackName?: string;
+    }) =>
+      Effect.gen(function* () {
+        if (
+          params.institutionId !== undefined &&
+          Number.isInteger(params.institutionId) &&
+          params.institutionId > 0
+        ) {
+          const inst = yield* repo.getInstitutionById(params.institutionId);
+          if (!inst) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message: "Selected institution was not found.",
+              }),
+            );
+          }
+          return inst;
+        }
+        const trimmedName = (params.fallbackName ?? "").trim();
+        if (!trimmedName) {
+          return yield* Effect.fail(
+            new FinanceValidationError({
+              message: "Please select an institution.",
+            }),
+          );
+        }
+        return yield* repo.findOrCreateInstitutionByName(trimmedName);
+      });
+
     return {
+      listInstitutions: () => repo.listInstitutions(),
+
+      createInstitution: (input) =>
+        Effect.gen(function* () {
+          const validated = yield* validateInstitutionInput(input);
+          return yield* repo.createInstitution(validated);
+        }),
+
+      updateInstitution: (id, input) =>
+        Effect.gen(function* () {
+          const validated = yield* validateInstitutionInput(input);
+          return yield* repo.updateInstitution(id, validated);
+        }),
+
+      deleteInstitution: (id) =>
+        Effect.gen(function* () {
+          const deleted = yield* repo.deleteInstitution(id);
+          if (!deleted) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Institution #${id} not found.`,
+              }),
+            );
+          }
+        }),
+
       getDashboard: (options) =>
         Effect.gen(function* () {
           const accounts = yield* repo.listAccountSummaries();
@@ -755,57 +1390,58 @@ export const FinanceServiceLive = Layer.effect(
               new FinanceNotFoundError({ message: `Account #${id} not found.` }),
             );
           }
-          const txns = yield* repo.listTransactionsForAccount(id);
-          const imports = yield* repo.listImportsForAccount(id);
-          const categories = yield* repo.listDistinctExpenseCategories();
+          const [txns, imports, categories, transfers, institutions] =
+            yield* Effect.all([
+              repo.listTransactionsForAccount(id),
+              repo.listImportsForAccount(id),
+              repo.listDistinctExpenseCategories(),
+              repo.listSelfTransfers(),
+              repo.listInstitutions(),
+            ]);
+          const linkedTransactionIds = new Set<number>();
+          for (const st of transfers) {
+            linkedTransactionIds.add(st.fromTransactionId);
+            linkedTransactionIds.add(st.toTransactionId);
+          }
           return {
             account: toAccountViewModel(summary, now),
-            transactions: withRunningBalances(txns),
+            transactions: withRunningBalances(
+              txns,
+              summary.openingBalanceCents,
+            ),
             imports,
             categories,
+            linkedTransactionIds,
+            institutions,
           };
         }),
 
       createAccount: (input) =>
         Effect.gen(function* () {
-          const validated = yield* validateAccountFields(input);
-
-          let openingTransaction:
-            | { readonly amountCents: number; readonly occurredAt: string }
-            | undefined;
-
-          const rawOpening = input.openingBalanceDollars?.trim() ?? "";
-          if (rawOpening.length > 0) {
-            const amountCents = parseDollarsToCents(rawOpening);
-            if (amountCents === null) {
-              return yield* Effect.fail(
-                new FinanceValidationError({
-                  message:
-                    "Opening balance must be a valid dollar amount (e.g. 1250.00).",
-                }),
-              );
-            }
-            const occurredAt = normalizeIsoTimestamp(input.openingBalanceAt);
-            if (!occurredAt) {
-              return yield* Effect.fail(
-                new FinanceValidationError({
-                  message: "Opening balance date/time is invalid.",
-                }),
-              );
-            }
-            openingTransaction = { amountCents, occurredAt };
-          }
-
+          const base = yield* validateAccountBaseFields(input);
+          const inst = yield* resolveInstitution({
+            institutionId: input.institutionId,
+            fallbackName: input.institutionName,
+          });
           return yield* repo.createAccount({
-            ...validated,
-            openingTransaction,
+            ...base,
+            institutionId: inst.id,
+            institutionName: inst.name,
           });
         }),
 
       updateAccount: (id, input) =>
         Effect.gen(function* () {
-          const validated = yield* validateAccountFields(input);
-          return yield* repo.updateAccount(id, validated);
+          const base = yield* validateAccountBaseFields(input);
+          const inst = yield* resolveInstitution({
+            institutionId: input.institutionId,
+            fallbackName: input.institutionName,
+          });
+          return yield* repo.updateAccount(id, {
+            ...base,
+            institutionId: inst.id,
+            institutionName: inst.name,
+          });
         }),
 
       deleteAccount: (id) =>
@@ -864,6 +1500,12 @@ export const FinanceServiceLive = Layer.effect(
             amountCents <= 0
               ? normalizeCategory(input.expensePrimaryCategory)
               : null;
+          const transactionType: BankTransactionType =
+            amountCents > 0
+              ? "credit"
+              : input.transactionType === "self-transfer"
+                ? "self-transfer"
+                : "payment";
 
           return yield* repo.createTransaction({
             accountId: input.accountId,
@@ -872,6 +1514,7 @@ export const FinanceServiceLive = Layer.effect(
             description,
             notes,
             expensePrimaryCategory,
+            transactionType,
           });
         }),
 
@@ -891,6 +1534,25 @@ export const FinanceServiceLive = Layer.effect(
           }
           return updated;
         }),
+
+      updateBankTransactionType: (accountId, transactionRowId, transactionType) =>
+        Effect.gen(function* () {
+          const updated = yield* repo.updateBankTransactionType(
+            accountId,
+            transactionRowId,
+            transactionType,
+          );
+          if (!updated) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Transaction #${transactionRowId} not found.`,
+              }),
+            );
+          }
+          return updated;
+        }),
+
+      listSelfTransfers: () => repo.listSelfTransfers(),
 
       importTransactionsCsv: (input) =>
         Effect.gen(function* () {
@@ -932,6 +1594,7 @@ export const FinanceServiceLive = Layer.effect(
             readonly description: string;
             readonly notes: string;
             readonly expensePrimaryCategory: string | null;
+            readonly transactionType: BankTransactionType;
           }> = [];
           let skippedDuplicateCount = 0;
 
@@ -950,6 +1613,7 @@ export const FinanceServiceLive = Layer.effect(
               description: row.description,
               notes: row.notes,
               expensePrimaryCategory: null,
+              transactionType: row.amountCents > 0 ? "credit" : "payment",
             });
           }
 
@@ -973,6 +1637,7 @@ export const FinanceServiceLive = Layer.effect(
                   description: "Opening Balance (CSV)",
                   notes: "Seeded from CSV Current balance",
                   expensePrimaryCategory: null,
+                  transactionType: priorBalanceCents > 0 ? "credit" : "payment",
                 });
               }
             }
@@ -1028,10 +1693,23 @@ export const FinanceServiceLive = Layer.effect(
           });
 
           const chronological = orderCsvChronologically(parsed.transactions);
-          const existing = yield* repo.listTransactionsForAccount(
-            input.accountId,
-          );
+          const [
+            existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
+          ] = yield* Effect.all([
+            repo.listTransactionsForAccount(input.accountId),
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+          ]);
           const existingKeys = new Set(existing.map(dateAmountKey));
+          const accountMap = new Map(accounts.map((a) => [a.id, a]));
+          const cardMap = new Map(creditCards.map((c) => [c.id, c]));
+          const trackedIssuers = creditCards.map((c) => c.issuer);
 
           let expectedBalanceCents: number | null = null;
           let expectedBalanceAt: string | null = null;
@@ -1049,6 +1727,38 @@ export const FinanceServiceLive = Layer.effect(
 
           const stagedRows = chronological.map((row, idx) => {
             const isSuspectedDuplicate = existingKeys.has(dateAmountKey(row));
+            const candidates = findBankSelfTransferCandidates({
+              accountId: input.accountId,
+              occurredAt: row.occurredAt,
+              amountCents: row.amountCents,
+              allBankTransactions,
+              allCreditCardTransactions,
+              accountMap,
+              cardMap,
+            });
+            const looksLikeSelfTransfer =
+              row.amountCents < 0 &&
+              isSuspectedBankSelfTransferText(
+                {
+                  amountCents: row.amountCents,
+                  description: row.description,
+                  notes: row.notes,
+                  expensePrimaryCategory: null,
+                  isCreditCardPayment: false,
+                },
+                trackedIssuers,
+              );
+            const isSuspectedSelfTransfer =
+              candidates.length > 0 || looksLikeSelfTransfer;
+            const transactionType: BankTransactionType =
+              row.amountCents > 0
+                ? "credit"
+                : isSuspectedSelfTransfer
+                  ? "self-transfer"
+                  : "payment";
+            const linkedTransactionId =
+              candidates.length > 0 ? candidates[0]!.transactionId : null;
+
             return {
               rowOrder: idx,
               csvRowNumber: row.rowNumber,
@@ -1057,8 +1767,11 @@ export const FinanceServiceLive = Layer.effect(
               description: row.description,
               notes: row.notes,
               expensePrimaryCategory: null,
+              transactionType,
               currentBalanceCents: row.currentBalanceCents,
               isSuspectedDuplicate,
+              isSuspectedSelfTransfer,
+              linkedTransactionId,
               decision: isSuspectedDuplicate
                 ? ("pending" as const)
                 : ("keep" as const),
@@ -1071,6 +1784,7 @@ export const FinanceServiceLive = Layer.effect(
               accountId: input.accountId,
               filename: (input.filename ?? "").trim(),
               seedOpeningBalance: input.seedOpeningBalance !== false,
+              isCurrent: input.isCurrent !== false,
               skippedPendingCount: parsed.skippedPendingCount,
               skippedOtherStatusCount: parsed.skippedOtherStatusCount,
               expectedBalanceCents,
@@ -1097,6 +1811,10 @@ export const FinanceServiceLive = Layer.effect(
             rows: reloaded.rows,
             accountSummary,
             existingTransactions: existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
             now,
           });
         }),
@@ -1119,12 +1837,28 @@ export const FinanceServiceLive = Layer.effect(
               }),
             );
           }
-          const existing = yield* repo.listTransactionsForAccount(accountId);
+          const [
+            existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
+          ] = yield* Effect.all([
+            repo.listTransactionsForAccount(accountId),
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+          ]);
           return buildStagedReviewData({
             staging: loaded.staging,
             rows: loaded.rows,
             accountSummary,
             existingTransactions: existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
             now,
           });
         }),
@@ -1173,12 +1907,109 @@ export const FinanceServiceLive = Layer.effect(
               }),
             );
           }
-          const existing = yield* repo.listTransactionsForAccount(accountId);
+          const [
+            existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
+          ] = yield* Effect.all([
+            repo.listTransactionsForAccount(accountId),
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+          ]);
           return buildStagedReviewData({
             staging: reloaded.staging,
             rows: reloaded.rows,
             accountSummary,
             existingTransactions: existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
+            now,
+          });
+        }),
+
+      setStagedRowSelfTransfer: (
+        accountId,
+        stagingId,
+        rowId,
+        params,
+        now = new Date(),
+      ) =>
+        Effect.gen(function* () {
+          const accountSummary = yield* repo.getAccountSummaryById(accountId);
+          if (!accountSummary) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Account #${accountId} not found.`,
+              }),
+            );
+          }
+          const loaded = yield* repo.getStagedImport(accountId, stagingId);
+          if (!loaded) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: "Staged import was not found or has already been completed.",
+              }),
+            );
+          }
+          const targetRow = loaded.rows.find((r) => r.id === rowId);
+          if (!targetRow) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Staged row #${rowId} not found.`,
+              }),
+            );
+          }
+          const enforcedType: BankTransactionType =
+            targetRow.amountCents > 0
+              ? "credit"
+              : params.transactionType === "self-transfer"
+                ? "self-transfer"
+                : "payment";
+          const enforcedLink =
+            enforcedType === "payment" ? null : params.linkedTransactionId;
+
+          yield* repo.updateStagedRowSelfTransfer(
+            stagingId,
+            rowId,
+            enforcedType,
+            enforcedLink,
+          );
+          const reloaded = yield* repo.getStagedImport(accountId, stagingId);
+          if (!reloaded) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: "Staged import was not found.",
+              }),
+            );
+          }
+          const [
+            existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
+          ] = yield* Effect.all([
+            repo.listTransactionsForAccount(accountId),
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+          ]);
+          return buildStagedReviewData({
+            staging: reloaded.staging,
+            rows: reloaded.rows,
+            accountSummary,
+            existingTransactions: existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
             now,
           });
         }),
@@ -1201,12 +2032,28 @@ export const FinanceServiceLive = Layer.effect(
               }),
             );
           }
-          const existing = yield* repo.listTransactionsForAccount(accountId);
+          const [
+            existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
+          ] = yield* Effect.all([
+            repo.listTransactionsForAccount(accountId),
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+          ]);
           const review = buildStagedReviewData({
             staging: loaded.staging,
             rows: loaded.rows,
             accountSummary,
             existingTransactions: existing,
+            allBankTransactions,
+            allCreditCardTransactions,
+            accounts,
+            creditCards,
             now: new Date(),
           });
 
@@ -1233,6 +2080,10 @@ export const FinanceServiceLive = Layer.effect(
             );
           }
 
+          const bankByTxnId = new Map(
+            allBankTransactions.map((t) => [t.transactionId, t]),
+          );
+
           // When force-uploading, import all rows that were not explicitly dropped
           const keptRows = forceUpload
             ? loaded.rows.filter((r) => r.decision !== "drop")
@@ -1241,29 +2092,69 @@ export const FinanceServiceLive = Layer.effect(
           const toInsert: Array<{
             readonly occurredAt: string;
             readonly amountCents: number;
+            readonly balanceCents?: number | null;
+            readonly sortOrder?: number;
             readonly description: string;
             readonly notes: string;
             readonly expensePrimaryCategory: string | null;
-          }> = keptRows.map((row) => ({
-            occurredAt: row.occurredAt,
-            amountCents: row.amountCents,
-            description: row.description,
-            notes: row.notes,
-            expensePrimaryCategory:
-              row.amountCents <= 0 ? row.expensePrimaryCategory : null,
-          }));
+            readonly transactionType: BankTransactionType;
+            readonly selfTransferLink?: {
+              readonly linkedTransactionId: number;
+              readonly direction: "outgoing" | "incoming";
+              readonly fromDescription: string;
+            };
+          }> = keptRows.map((row, idx) => {
+            const txnType: BankTransactionType =
+              row.amountCents > 0
+                ? "credit"
+                : row.transactionType === "self-transfer"
+                  ? "self-transfer"
+                  : "payment";
+            let selfTransferLink:
+              | {
+                  readonly linkedTransactionId: number;
+                  readonly direction: "outgoing" | "incoming";
+                  readonly fromDescription: string;
+                }
+              | undefined;
+            if (row.linkedTransactionId !== null) {
+              if (row.amountCents < 0 && txnType === "self-transfer") {
+                selfTransferLink = {
+                  linkedTransactionId: row.linkedTransactionId,
+                  direction: "outgoing",
+                  fromDescription: row.description,
+                };
+              } else if (row.amountCents > 0) {
+                const matchedFrom = bankByTxnId.get(row.linkedTransactionId);
+                selfTransferLink = {
+                  linkedTransactionId: row.linkedTransactionId,
+                  direction: "incoming",
+                  fromDescription: matchedFrom?.description ?? row.description,
+                };
+              }
+            }
+            return {
+              occurredAt: row.occurredAt,
+              amountCents: row.amountCents,
+              balanceCents: row.currentBalanceCents,
+              // stagedRows are already stored in chronological (oldest-first) order
+              sortOrder: (idx + 1) * 1000,
+              description: row.description,
+              notes: row.notes,
+              expensePrimaryCategory:
+                row.amountCents <= 0 ? row.expensePrimaryCategory : null,
+              transactionType: txnType,
+              selfTransferLink,
+            };
+          });
 
           const seededOpeningBalanceCents =
             review.balanceValidation.seededOpeningBalanceCents;
           if (seededOpeningBalanceCents !== null && keptRows.length > 0) {
-            const oldestKept = keptRows[0]!;
-            toInsert.unshift({
-              occurredAt: oldestKept.occurredAt,
-              amountCents: seededOpeningBalanceCents,
-              description: "Opening Balance (CSV)",
-              notes: "Seeded from CSV Current balance",
-              expensePrimaryCategory: null,
-            });
+            yield* repo.updateAccountOpeningBalance(
+              accountId,
+              accountSummary.openingBalanceCents + seededOpeningBalanceCents,
+            );
           }
 
           let importId: string | null = null;
@@ -1276,6 +2167,18 @@ export const FinanceServiceLive = Layer.effect(
             });
           }
 
+          const shouldMarkCurrent =
+            options?.isCurrent !== undefined
+              ? options.isCurrent
+              : loaded.staging.isCurrent;
+          if (shouldMarkCurrent) {
+            yield* repo.upsertAccountSyncTimestamp(
+              "bank",
+              accountId,
+              new Date().toISOString(),
+            );
+          }
+
           yield* repo.deleteStagedImport(accountId, stagingId);
 
           return {
@@ -1286,6 +2189,65 @@ export const FinanceServiceLive = Layer.effect(
             skippedOtherStatusCount: loaded.staging.skippedOtherStatusCount,
             seededOpeningBalanceCents,
           };
+        }),
+
+      markAccountSynced: (accountId, now = new Date()) =>
+        Effect.gen(function* () {
+          const existing = yield* repo.getAccountSummaryById(accountId);
+          if (!existing) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Account #${accountId} not found.`,
+              }),
+            );
+          }
+          yield* repo.upsertAccountSyncTimestamp(
+            "bank",
+            accountId,
+            now.toISOString(),
+          );
+          const refreshed = yield* repo.getAccountSummaryById(accountId);
+          return toAccountViewModel(refreshed ?? existing, now);
+        }),
+
+      reconcileAccountBalance: (
+        accountId,
+        targetBalanceDollars,
+        now = new Date(),
+      ) =>
+        Effect.gen(function* () {
+          const targetCents = parseDollarsToCents(targetBalanceDollars);
+          if (targetCents === null) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message:
+                  "Current balance must be a valid dollar amount (e.g. 5581.29).",
+              }),
+            );
+          }
+          const existing = yield* repo.getAccountSummaryById(accountId);
+          if (!existing) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Account #${accountId} not found.`,
+              }),
+            );
+          }
+          const txns = yield* repo.listTransactionsForAccount(accountId);
+          const adjs = yield* repo.listAdjustmentTransactionsForAccount(
+            "bank",
+            accountId,
+          );
+          const txnSum = txns.reduce((sum, t) => sum + t.amountCents, 0);
+          const nonInitialAdjSum = adjs
+            .filter((a) => !a.isInitial)
+            .reduce((sum, a) => sum + a.amountCents, 0);
+          const newOpeningBalanceCents = targetCents - txnSum - nonInitialAdjSum;
+          const updated = yield* repo.updateAccountOpeningBalance(
+            accountId,
+            newOpeningBalanceCents,
+          );
+          return toAccountViewModel(updated, now);
         }),
 
       cancelStagedImport: (accountId, stagingId) =>
@@ -1341,27 +2303,58 @@ export const FinanceServiceLive = Layer.effect(
               }),
             );
           }
-          const txns = yield* repo.listTransactionsForCreditCard(id);
-          const imports = yield* repo.listImportsForCreditCard(id);
-          const categories = yield* repo.listDistinctExpenseCategories();
+          const [txns, imports, categories, transfers, institutions] =
+            yield* Effect.all([
+              repo.listTransactionsForCreditCard(id),
+              repo.listImportsForCreditCard(id),
+              repo.listDistinctExpenseCategories(),
+              repo.listSelfTransfers(),
+              repo.listInstitutions(),
+            ]);
+          const linkedTransactionIds = new Set<number>();
+          for (const st of transfers) {
+            linkedTransactionIds.add(st.fromTransactionId);
+            linkedTransactionIds.add(st.toTransactionId);
+          }
           return {
             card: toCreditCardViewModel(summary, now),
-            transactions: withCreditCardRunningBalances(txns),
+            transactions: withCreditCardRunningBalances(
+              txns,
+              summary.openingBalanceCents,
+            ),
             imports,
             categories,
+            linkedTransactionIds,
+            institutions,
           };
         }),
 
       createCreditCard: (input) =>
         Effect.gen(function* () {
-          const validated = yield* validateCreditCardFields(input);
-          return yield* repo.createCreditCard(validated);
+          const base = yield* validateCreditCardBaseFields(input);
+          const inst = yield* resolveInstitution({
+            institutionId: input.institutionId,
+            fallbackName: input.issuer,
+          });
+          return yield* repo.createCreditCard({
+            ...base,
+            institutionId: inst.id,
+            issuer: inst.name,
+          });
         }),
 
       updateCreditCard: (id, input) =>
         Effect.gen(function* () {
-          const validated = yield* validateCreditCardFields(input);
-          return yield* repo.updateCreditCard(id, validated);
+          const base = yield* validateCreditCardBaseFields(input);
+          const inst = yield* resolveInstitution({
+            institutionId: input.institutionId,
+            fallbackName: input.issuer,
+          });
+          return yield* repo.updateCreditCard(id, {
+            ...base,
+            institutionId: inst.id,
+            issuer: inst.name,
+          });
         }),
 
       deleteCreditCard: (id) =>
@@ -1527,25 +2520,33 @@ export const FinanceServiceLive = Layer.effect(
           const chronological = orderCreditCardCsvChronologically(
             parsed.transactions,
           );
-          const existing = yield* repo.listTransactionsForCreditCard(
-            input.creditCardId,
-          );
+          const [existing, allBankTransactions, accounts] = yield* Effect.all([
+            repo.listTransactionsForCreditCard(input.creditCardId),
+            repo.listAllBankTransactions(),
+            repo.listAccountSummaries(),
+          ]);
+          const accountMap = new Map(accounts.map((a) => [a.id, a]));
           const existingKeys = new Set(
-            existing.map((t) =>
-              dateAmountKey({ occurredAt: t.date, amountCents: t.amountCents }),
-            ),
+            existing.flatMap((t) => creditCardRowDateKeys(t)),
           );
 
           const stagingId = randomUUID();
           const createdAt = now.toISOString();
 
           const stagedRows = chronological.map((row, idx) => {
-            const isSuspectedDuplicate = existingKeys.has(
-              dateAmountKey({
-                occurredAt: row.date,
-                amountCents: row.amountCents,
-              }),
+            const isSuspectedDuplicate = creditCardRowDateKeys(row).some((k) =>
+              existingKeys.has(k),
             );
+            const candidates = findCreditCardSelfTransferCandidates({
+              date: row.date,
+              amountCents: row.amountCents,
+              allBankTransactions,
+              accountMap,
+            });
+            const isSuspectedSelfTransfer = candidates.length > 0;
+            const linkedTransactionId =
+              candidates.length > 0 ? candidates[0]!.transactionId : null;
+
             return {
               rowOrder: idx,
               csvRowNumber: row.rowNumber,
@@ -1556,6 +2557,8 @@ export const FinanceServiceLive = Layer.effect(
               description: row.description,
               expensePrimaryCategory: row.expensePrimaryCategory,
               isSuspectedDuplicate,
+              isSuspectedSelfTransfer,
+              linkedTransactionId,
               decision: isSuspectedDuplicate
                 ? ("pending" as const)
                 : ("keep" as const),
@@ -1567,6 +2570,7 @@ export const FinanceServiceLive = Layer.effect(
               stagingId,
               creditCardId: input.creditCardId,
               filename: (input.filename ?? "").trim(),
+              isCurrent: input.isCurrent !== false,
               expectedBalanceCents,
               createdAt,
             },
@@ -1590,6 +2594,8 @@ export const FinanceServiceLive = Layer.effect(
             rows: reloaded.rows,
             cardSummary,
             existingTransactions: existing,
+            allBankTransactions,
+            accounts,
             now,
           });
         }),
@@ -1620,13 +2626,18 @@ export const FinanceServiceLive = Layer.effect(
               }),
             );
           }
-          const existing =
-            yield* repo.listTransactionsForCreditCard(creditCardId);
+          const [existing, allBankTransactions, accounts] = yield* Effect.all([
+            repo.listTransactionsForCreditCard(creditCardId),
+            repo.listAllBankTransactions(),
+            repo.listAccountSummaries(),
+          ]);
           return buildStagedCreditCardReviewData({
             staging: loaded.staging,
             rows: loaded.rows,
             cardSummary,
             existingTransactions: existing,
+            allBankTransactions,
+            accounts,
             now,
           });
         }),
@@ -1682,13 +2693,85 @@ export const FinanceServiceLive = Layer.effect(
               }),
             );
           }
-          const existing =
-            yield* repo.listTransactionsForCreditCard(creditCardId);
+          const [existing, allBankTransactions, accounts] = yield* Effect.all([
+            repo.listTransactionsForCreditCard(creditCardId),
+            repo.listAllBankTransactions(),
+            repo.listAccountSummaries(),
+          ]);
           return buildStagedCreditCardReviewData({
             staging: reloaded.staging,
             rows: reloaded.rows,
             cardSummary,
             existingTransactions: existing,
+            allBankTransactions,
+            accounts,
+            now,
+          });
+        }),
+
+      setStagedCreditCardRowSelfTransfer: (
+        creditCardId,
+        stagingId,
+        rowId,
+        linkedTransactionId,
+        now = new Date(),
+      ) =>
+        Effect.gen(function* () {
+          const cardSummary = yield* repo.getCreditCardSummaryById(creditCardId);
+          if (!cardSummary) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Credit card #${creditCardId} not found.`,
+              }),
+            );
+          }
+          const loaded = yield* repo.getStagedCreditCardImport(
+            creditCardId,
+            stagingId,
+          );
+          if (!loaded) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message:
+                  "Staged credit card import was not found or has already been completed.",
+              }),
+            );
+          }
+          const updated = yield* repo.updateStagedCreditCardRowSelfTransfer(
+            stagingId,
+            rowId,
+            linkedTransactionId,
+          );
+          if (!updated) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Staged credit card row #${rowId} not found.`,
+              }),
+            );
+          }
+          const reloaded = yield* repo.getStagedCreditCardImport(
+            creditCardId,
+            stagingId,
+          );
+          if (!reloaded) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: "Staged credit card import was not found.",
+              }),
+            );
+          }
+          const [existing, allBankTransactions, accounts] = yield* Effect.all([
+            repo.listTransactionsForCreditCard(creditCardId),
+            repo.listAllBankTransactions(),
+            repo.listAccountSummaries(),
+          ]);
+          return buildStagedCreditCardReviewData({
+            staging: reloaded.staging,
+            rows: reloaded.rows,
+            cardSummary,
+            existingTransactions: existing,
+            allBankTransactions,
+            accounts,
             now,
           });
         }),
@@ -1715,13 +2798,18 @@ export const FinanceServiceLive = Layer.effect(
               }),
             );
           }
-          const existing =
-            yield* repo.listTransactionsForCreditCard(creditCardId);
+          const [existing, allBankTransactions, accounts] = yield* Effect.all([
+            repo.listTransactionsForCreditCard(creditCardId),
+            repo.listAllBankTransactions(),
+            repo.listAccountSummaries(),
+          ]);
           const review = buildStagedCreditCardReviewData({
             staging: loaded.staging,
             rows: loaded.rows,
             cardSummary,
             existingTransactions: existing,
+            allBankTransactions,
+            accounts,
             now: new Date(),
           });
 
@@ -1748,18 +2836,38 @@ export const FinanceServiceLive = Layer.effect(
             );
           }
 
+          const bankByTxnId = new Map(
+            allBankTransactions.map((t) => [t.transactionId, t]),
+          );
+
           const keptRows = forceUpload
             ? loaded.rows.filter((r) => r.decision !== "drop")
             : loaded.rows.filter((r) => r.decision === "keep");
 
-          const toInsert = keptRows.map((row) => ({
-            date: row.date,
-            postedDate: row.postedDate,
-            amountCents: row.amountCents,
-            description: row.description,
-            expensePrimaryCategory:
-              row.amountCents > 0 ? row.expensePrimaryCategory : null,
-          }));
+          const toInsert = keptRows.map((row) => {
+            let linkedFromBankTransaction:
+              | {
+                  readonly fromTransactionId: number;
+                  readonly fromDescription: string;
+                }
+              | undefined;
+            if (row.amountCents < 0 && row.linkedTransactionId !== null) {
+              const matchedFrom = bankByTxnId.get(row.linkedTransactionId);
+              linkedFromBankTransaction = {
+                fromTransactionId: row.linkedTransactionId,
+                fromDescription: matchedFrom?.description ?? row.description,
+              };
+            }
+            return {
+              date: row.date,
+              postedDate: row.postedDate,
+              amountCents: row.amountCents,
+              description: row.description,
+              expensePrimaryCategory:
+                row.amountCents > 0 ? row.expensePrimaryCategory : null,
+              linkedFromBankTransaction,
+            };
+          });
 
           let importId: string | null = null;
           if (toInsert.length > 0) {
@@ -1775,6 +2883,18 @@ export const FinanceServiceLive = Layer.effect(
             );
           }
 
+          const shouldMarkCurrent =
+            options?.isCurrent !== undefined
+              ? options.isCurrent
+              : loaded.staging.isCurrent;
+          if (shouldMarkCurrent) {
+            yield* repo.upsertAccountSyncTimestamp(
+              "credit_card",
+              creditCardId,
+              new Date().toISOString(),
+            );
+          }
+
           yield* repo.deleteStagedCreditCardImport(creditCardId, stagingId);
 
           return {
@@ -1782,6 +2902,65 @@ export const FinanceServiceLive = Layer.effect(
             importedCount: keptRows.length,
             skippedDuplicateCount: review.droppedRowCount,
           };
+        }),
+
+      markCreditCardSynced: (creditCardId, now = new Date()) =>
+        Effect.gen(function* () {
+          const existing = yield* repo.getCreditCardSummaryById(creditCardId);
+          if (!existing) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Credit card #${creditCardId} not found.`,
+              }),
+            );
+          }
+          yield* repo.upsertAccountSyncTimestamp(
+            "credit_card",
+            creditCardId,
+            now.toISOString(),
+          );
+          const refreshed = yield* repo.getCreditCardSummaryById(creditCardId);
+          return toCreditCardViewModel(refreshed ?? existing, now);
+        }),
+
+      reconcileCreditCardBalance: (
+        creditCardId,
+        targetBalanceDollars,
+        now = new Date(),
+      ) =>
+        Effect.gen(function* () {
+          const targetCents = parseDollarsToCents(targetBalanceDollars);
+          if (targetCents === null) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message:
+                  "Current balance must be a valid dollar amount (e.g. 245.50).",
+              }),
+            );
+          }
+          const existing = yield* repo.getCreditCardSummaryById(creditCardId);
+          if (!existing) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Credit card #${creditCardId} not found.`,
+              }),
+            );
+          }
+          const txns = yield* repo.listTransactionsForCreditCard(creditCardId);
+          const adjs = yield* repo.listAdjustmentTransactionsForAccount(
+            "credit_card",
+            creditCardId,
+          );
+          const txnSum = txns.reduce((sum, t) => sum + t.amountCents, 0);
+          const nonInitialAdjSum = adjs
+            .filter((a) => !a.isInitial)
+            .reduce((sum, a) => sum + a.amountCents, 0);
+          const newOpeningBalanceCents = targetCents - txnSum - nonInitialAdjSum;
+          const updated = yield* repo.updateCreditCardOpeningBalance(
+            creditCardId,
+            newOpeningBalanceCents,
+          );
+          return toCreditCardViewModel(updated, now);
         }),
 
       cancelStagedCreditCardImport: (creditCardId, stagingId) =>
@@ -1813,17 +2992,25 @@ export const FinanceServiceLive = Layer.effect(
 
       getWeeklyExpensesVsBalance: (options) =>
         Effect.gen(function* () {
-          const [bankTxns, ccTxns, creditCards] = yield* Effect.all([
+          const [bankTxns, ccTxns, accounts, creditCards] = yield* Effect.all([
             repo.listAllBankTransactions(),
             repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
             repo.listCreditCardSummaries(),
           ]);
           const trackedIssuers = creditCards.map((c) => c.issuer);
+          const initialBankBalanceCents = accounts.reduce(
+            (sum, a) => sum + a.openingBalanceCents,
+            0,
+          );
           return computeWeeklyExpensesVsBalance(
             bankTxns,
             ccTxns,
             trackedIssuers,
-            options,
+            {
+              ...options,
+              initialBankBalanceCents,
+            },
           );
         }),
 
@@ -1844,6 +3031,1304 @@ export const FinanceServiceLive = Layer.effect(
             now,
           });
         }),
+
+      getUnifiedTransactionsGrid: (options) =>
+        Effect.gen(function* () {
+          const [bankTxns, ccTxns, adjTxns, accounts, creditCards, transfers] =
+            yield* Effect.all([
+              repo.listAllBankTransactions(),
+              repo.listAllCreditCardTransactions(),
+              repo.listAllAdjustmentTransactions(),
+              repo.listAccountSummaries(),
+              repo.listCreditCardSummaries(),
+              repo.listSelfTransfers(),
+            ]);
+
+          const accountMap = new Map(accounts.map((a) => [a.id, a]));
+          const cardMap = new Map(creditCards.map((c) => [c.id, c]));
+          const linkMap = new Map<number, number>();
+          for (const st of transfers) {
+            linkMap.set(st.fromTransactionId, st.toTransactionId);
+            linkMap.set(st.toTransactionId, st.fromTransactionId);
+          }
+
+          const allItems: Array<Omit<UnifiedTransactionGridItem, "runningBalanceCents">> = [
+            ...bankTxns.map((bt) => {
+              const acct = accountMap.get(bt.accountId);
+              const linkedTo = linkMap.get(bt.transactionId) ?? null;
+              return {
+                transactionId: bt.transactionId,
+                rowId: bt.id,
+                sourceType: "bank" as const,
+                sourceId: bt.accountId,
+                sourceName: acct
+                  ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                  : `Account #${bt.accountId}`,
+                date: toDateKey(bt.occurredAt),
+                rawOccurredAt: bt.occurredAt,
+                postedDate: null,
+                description: bt.description,
+                notes: bt.notes,
+                amountCents: bt.amountCents,
+                category: bt.expensePrimaryCategory,
+                transactionType:
+                  linkedTo !== null ? ("self-transfer" as const) : bt.transactionType,
+                canEditType: true,
+                canEditCategory: bt.amountCents <= 0,
+                isLinked: linkedTo !== null,
+                linkedTransactionId: linkedTo,
+                datasource: bt.datasource,
+              };
+            }),
+            ...ccTxns.map((ct) => {
+              const card = cardMap.get(ct.creditCardId);
+              const linkedTo = linkMap.get(ct.transactionId) ?? null;
+              return {
+                transactionId: ct.transactionId,
+                rowId: ct.id,
+                sourceType: "credit_card" as const,
+                sourceId: ct.creditCardId,
+                sourceName: card
+                  ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                  : `Card #${ct.creditCardId}`,
+                date: toDateKey(ct.date),
+                rawOccurredAt: ct.date,
+                postedDate: ct.postedDate,
+                description: ct.description,
+                notes: "",
+                amountCents: ct.amountCents,
+                category: ct.expensePrimaryCategory,
+                transactionType:
+                  ct.amountCents > 0
+                    ? ("charge" as const)
+                    : linkedTo !== null
+                      ? ("self-transfer" as const)
+                      : ("credit" as const),
+                canEditType: false,
+                canEditCategory: ct.amountCents > 0,
+                isLinked: linkedTo !== null,
+                linkedTransactionId: linkedTo,
+                datasource: ct.datasource,
+              };
+            }),
+            ...adjTxns
+              .filter((adj) => !adj.isInitial)
+              .map((adj) => {
+                const acct =
+                  adj.accountType === "bank"
+                    ? accountMap.get(adj.accountId)
+                    : undefined;
+                const card =
+                  adj.accountType === "credit_card"
+                    ? cardMap.get(adj.accountId)
+                    : undefined;
+                return {
+                  transactionId: adj.transactionId,
+                  rowId: adj.id,
+                  sourceType: adj.accountType,
+                  sourceId: adj.accountId,
+                  sourceName:
+                    adj.accountType === "bank"
+                      ? acct
+                        ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                        : `Account #${adj.accountId}`
+                      : card
+                        ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                        : `Card #${adj.accountId}`,
+                  date: toDateKey(adj.occurredAt),
+                  rawOccurredAt: adj.occurredAt,
+                  postedDate: null,
+                  description: adj.description,
+                  notes: "",
+                  amountCents: adj.amountCents,
+                  category: null,
+                  transactionType: "adjustment" as const,
+                  canEditType: false,
+                  canEditCategory: false,
+                  isLinked: false,
+                  linkedTransactionId: null,
+                  datasource: adj.datasource,
+                };
+              }),
+          ];
+
+          const netDelta = (it: {
+            readonly sourceType: "bank" | "credit_card";
+            readonly amountCents: number;
+          }): number =>
+            it.sourceType === "credit_card" ? -it.amountCents : it.amountCents;
+
+          const baseOpeningNetBalanceCents =
+            accounts.reduce((sum, a) => sum + a.openingBalanceCents, 0) -
+            creditCards.reduce((sum, c) => sum + c.openingBalanceCents, 0);
+
+          const query = (options?.search ?? "").trim().toLowerCase();
+          const from = (options?.from ?? "").trim();
+          const to = (options?.to ?? "").trim();
+
+          const filtered = allItems.filter((it) => {
+            if (from && it.date < from) return false;
+            if (to && it.date > to) return false;
+            if (
+              query &&
+              !(
+                it.description.toLowerCase().includes(query) ||
+                it.sourceName.toLowerCase().includes(query) ||
+                (it.category ?? "").toLowerCase().includes(query) ||
+                it.transactionType.toLowerCase().includes(query) ||
+                String(it.transactionId).includes(query)
+              )
+            ) {
+              return false;
+            }
+            return true;
+          });
+
+          // Sort filtered items chronologically (oldest first) to compute running balance
+          const filteredAsc = [...filtered].sort((a, b) => {
+            const dDiff = a.date.localeCompare(b.date);
+            if (dDiff !== 0) return dDiff;
+            return a.transactionId - b.transactionId;
+          });
+
+          const firstFiltered = filteredAsc[0];
+          const rangeStart = from || firstFiltered?.date || "";
+          const rangeEnd = to || "";
+
+          // Starting balance = total net balance of all accounts/cards strictly before the range start
+          let startingBalanceCents = baseOpeningNetBalanceCents;
+          let postRangeBalanceCents = baseOpeningNetBalanceCents;
+
+          for (const it of allItems) {
+            const delta = netDelta(it);
+            if (rangeStart && it.date < rangeStart) {
+              startingBalanceCents += delta;
+            }
+            if (!rangeEnd || it.date <= rangeEnd) {
+              postRangeBalanceCents += delta;
+            }
+          }
+
+          let running = startingBalanceCents;
+          const withBalancesAsc: UnifiedTransactionGridItem[] = filteredAsc.map(
+            (it) => {
+              running += netDelta(it);
+              return {
+                ...it,
+                runningBalanceCents: running,
+              };
+            },
+          );
+
+          const computedEndingBalanceCents = running;
+          const balanceDeltaCents =
+            computedEndingBalanceCents - postRangeBalanceCents;
+
+          return {
+            items: withBalancesAsc.reverse(), // Date DESC, Transaction ID DESC
+            startingBalanceCents,
+            computedEndingBalanceCents,
+            postRangeBalanceCents,
+            balanceDeltaCents,
+          };
+        }),
+
+      listAllUnifiedTransactions: (options) =>
+        Effect.gen(function* () {
+          // Reuse unified grid calculation and return items
+          const [bankTxns, ccTxns, accounts, creditCards, transfers] =
+            yield* Effect.all([
+              repo.listAllBankTransactions(),
+              repo.listAllCreditCardTransactions(),
+              repo.listAccountSummaries(),
+              repo.listCreditCardSummaries(),
+              repo.listSelfTransfers(),
+            ]);
+
+          const accountMap = new Map(accounts.map((a) => [a.id, a]));
+          const cardMap = new Map(creditCards.map((c) => [c.id, c]));
+          const linkMap = new Map<number, number>();
+          for (const st of transfers) {
+            linkMap.set(st.fromTransactionId, st.toTransactionId);
+            linkMap.set(st.toTransactionId, st.fromTransactionId);
+          }
+
+          const items: UnifiedTransactionGridItem[] = [
+            ...bankTxns.map((bt): UnifiedTransactionGridItem => {
+              const acct = accountMap.get(bt.accountId);
+              const linkedTo = linkMap.get(bt.transactionId) ?? null;
+              return {
+                transactionId: bt.transactionId,
+                rowId: bt.id,
+                sourceType: "bank",
+                sourceId: bt.accountId,
+                sourceName: acct
+                  ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                  : `Account #${bt.accountId}`,
+                date: toDateKey(bt.occurredAt),
+                rawOccurredAt: bt.occurredAt,
+                postedDate: null,
+                description: bt.description,
+                notes: bt.notes,
+                amountCents: bt.amountCents,
+                category: bt.expensePrimaryCategory,
+                transactionType:
+                  linkedTo !== null ? "self-transfer" : bt.transactionType,
+                canEditType: true,
+                canEditCategory: bt.amountCents <= 0,
+                isLinked: linkedTo !== null,
+                linkedTransactionId: linkedTo,
+                datasource: bt.datasource,
+                runningBalanceCents: 0,
+              };
+            }),
+            ...ccTxns.map((ct): UnifiedTransactionGridItem => {
+              const card = cardMap.get(ct.creditCardId);
+              const linkedTo = linkMap.get(ct.transactionId) ?? null;
+              return {
+                transactionId: ct.transactionId,
+                rowId: ct.id,
+                sourceType: "credit_card",
+                sourceId: ct.creditCardId,
+                sourceName: card
+                  ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                  : `Card #${ct.creditCardId}`,
+                date: toDateKey(ct.date),
+                rawOccurredAt: ct.date,
+                postedDate: ct.postedDate,
+                description: ct.description,
+                notes: "",
+                amountCents: ct.amountCents,
+                category: ct.expensePrimaryCategory,
+                transactionType:
+                  ct.amountCents > 0
+                    ? "charge"
+                    : linkedTo !== null
+                      ? "self-transfer"
+                      : "credit",
+                canEditType: false,
+                canEditCategory: ct.amountCents > 0,
+                isLinked: linkedTo !== null,
+                linkedTransactionId: linkedTo,
+                datasource: ct.datasource,
+                runningBalanceCents: 0,
+              };
+            }),
+          ];
+
+          const query = (options?.search ?? "").trim().toLowerCase();
+          const from = (options?.from ?? "").trim();
+          const to = (options?.to ?? "").trim();
+          const filtered = items.filter((it) => {
+            if (from && it.date < from) return false;
+            if (to && it.date > to) return false;
+            if (
+              query &&
+              !(
+                it.description.toLowerCase().includes(query) ||
+                it.sourceName.toLowerCase().includes(query) ||
+                (it.category ?? "").toLowerCase().includes(query) ||
+                it.transactionType.toLowerCase().includes(query) ||
+                String(it.transactionId).includes(query)
+              )
+            ) {
+              return false;
+            }
+            return true;
+          });
+
+          return filtered.sort((a, b) => {
+            const dDiff = b.date.localeCompare(a.date);
+            if (dDiff !== 0) return dDiff;
+            return b.transactionId - a.transactionId;
+          });
+        }),
+
+      getTransactionModalDetail: (transactionId) =>
+        Effect.gen(function* () {
+          const [
+            bankTxns,
+            ccTxns,
+            accounts,
+            creditCards,
+            transfers,
+            categories,
+          ] = yield* Effect.all([
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+            repo.listSelfTransfers(),
+            repo.listDistinctExpenseCategories(),
+          ]);
+
+          const accountMap = new Map(accounts.map((a) => [a.id, a]));
+          const cardMap = new Map(creditCards.map((c) => [c.id, c]));
+
+          const toCandidate = (txnId: number): SelfTransferCandidate | null => {
+            const bt = bankTxns.find((t) => t.transactionId === txnId);
+            if (bt) {
+              const acct = accountMap.get(bt.accountId);
+              return {
+                transactionId: bt.transactionId,
+                sourceType: "bank",
+                sourceId: bt.accountId,
+                sourceName: acct
+                  ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                  : `Account #${bt.accountId}`,
+                date: toDateKey(bt.occurredAt),
+                amountCents: bt.amountCents,
+                description: bt.description,
+              };
+            }
+            const ct = ccTxns.find((t) => t.transactionId === txnId);
+            if (ct) {
+              const card = cardMap.get(ct.creditCardId);
+              return {
+                transactionId: ct.transactionId,
+                sourceType: "credit_card",
+                sourceId: ct.creditCardId,
+                sourceName: card
+                  ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                  : `Card #${ct.creditCardId}`,
+                date: toDateKey(ct.date),
+                amountCents: ct.amountCents,
+                description: ct.description,
+              };
+            }
+            return null;
+          };
+
+          const linkedTransfer =
+            transfers.find(
+              (st) =>
+                st.fromTransactionId === transactionId ||
+                st.toTransactionId === transactionId,
+            ) ?? null;
+          const counterpartId = linkedTransfer
+            ? linkedTransfer.fromTransactionId === transactionId
+              ? linkedTransfer.toTransactionId
+              : linkedTransfer.fromTransactionId
+            : null;
+          const linkedCounterpart =
+            counterpartId !== null ? toCandidate(counterpartId) : null;
+
+          const bt = bankTxns.find((t) => t.transactionId === transactionId);
+          if (bt) {
+            const acct = accountMap.get(bt.accountId);
+            const candidates = findBankSelfTransferCandidates({
+              accountId: bt.accountId,
+              occurredAt: bt.occurredAt,
+              amountCents: bt.amountCents,
+              allBankTransactions: bankTxns,
+              allCreditCardTransactions: ccTxns,
+              accountMap,
+              cardMap,
+            });
+            return {
+              item: {
+                transactionId: bt.transactionId,
+                rowId: bt.id,
+                sourceType: "bank",
+                sourceId: bt.accountId,
+                sourceName: acct
+                  ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                  : `Account #${bt.accountId}`,
+                date: toDateKey(bt.occurredAt),
+                rawOccurredAt: bt.occurredAt,
+                postedDate: null,
+                description: bt.description,
+                notes: bt.notes,
+                amountCents: bt.amountCents,
+                category: bt.expensePrimaryCategory,
+                transactionType:
+                  linkedTransfer !== null
+                    ? "self-transfer"
+                    : bt.transactionType,
+                canEditType: true,
+                canEditCategory: bt.amountCents <= 0,
+                isLinked: linkedTransfer !== null,
+                linkedTransactionId: counterpartId,
+                datasource: bt.datasource,
+                runningBalanceCents: 0,
+              },
+              linkedTransfer,
+              linkedCounterpart,
+              candidates,
+              categories,
+            };
+          }
+
+          const ct = ccTxns.find((t) => t.transactionId === transactionId);
+          if (ct) {
+            const card = cardMap.get(ct.creditCardId);
+            const candidates = findCreditCardSelfTransferCandidates({
+              date: ct.date,
+              amountCents: ct.amountCents,
+              allBankTransactions: bankTxns,
+              accountMap,
+            });
+            return {
+              item: {
+                transactionId: ct.transactionId,
+                rowId: ct.id,
+                sourceType: "credit_card",
+                sourceId: ct.creditCardId,
+                sourceName: card
+                  ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                  : `Card #${ct.creditCardId}`,
+                date: toDateKey(ct.date),
+                rawOccurredAt: ct.date,
+                postedDate: ct.postedDate,
+                description: ct.description,
+                notes: "",
+                amountCents: ct.amountCents,
+                category: ct.expensePrimaryCategory,
+                transactionType:
+                  ct.amountCents > 0
+                    ? "charge"
+                    : linkedTransfer !== null
+                      ? "self-transfer"
+                      : "credit",
+                canEditType: false,
+                canEditCategory: ct.amountCents > 0,
+                isLinked: linkedTransfer !== null,
+                linkedTransactionId: counterpartId,
+                datasource: ct.datasource,
+                runningBalanceCents: 0,
+              },
+              linkedTransfer,
+              linkedCounterpart,
+              candidates,
+              categories,
+            };
+          }
+
+          return yield* Effect.fail(
+            new FinanceNotFoundError({
+              message: `Transaction #${transactionId} not found.`,
+            }),
+          );
+        }),
+
+      updateTransactionFromModal: (transactionId, params) =>
+        Effect.gen(function* () {
+          const [bankTxns, ccTxns] = yield* Effect.all([
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+          ]);
+
+          const bt = bankTxns.find((t) => t.transactionId === transactionId);
+          const ct = !bt
+            ? ccTxns.find((t) => t.transactionId === transactionId)
+            : undefined;
+
+          if (!bt && !ct) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Transaction #${transactionId} not found.`,
+              }),
+            );
+          }
+
+          if (bt) {
+            if (params.transactionType !== undefined) {
+              yield* repo.updateBankTransactionType(
+                bt.accountId,
+                bt.id,
+                params.transactionType,
+              );
+            }
+            if (
+              bt.amountCents <= 0 &&
+              params.expensePrimaryCategory !== undefined
+            ) {
+              yield* repo.updateBankTransactionCategory(
+                bt.accountId,
+                bt.id,
+                normalizeCategory(params.expensePrimaryCategory),
+              );
+            }
+          } else if (ct) {
+            if (
+              ct.amountCents > 0 &&
+              params.expensePrimaryCategory !== undefined
+            ) {
+              yield* repo.updateCreditCardTransactionCategory(
+                ct.creditCardId,
+                ct.id,
+                normalizeCategory(params.expensePrimaryCategory),
+              );
+            }
+          }
+
+          // Update self_transfers link if specified
+          if (params.linkedTransactionId !== undefined) {
+            const targetId = params.linkedTransactionId;
+            if (targetId === null) {
+              yield* repo.unlinkSelfTransferForTransaction(transactionId);
+            } else {
+              if (targetId === transactionId) {
+                return yield* Effect.fail(
+                  new FinanceValidationError({
+                    message: "Cannot link a transaction to itself.",
+                  }),
+                );
+              }
+              const otherBank = bankTxns.find(
+                (t) => t.transactionId === targetId,
+              );
+              const otherCc = !otherBank
+                ? ccTxns.find((t) => t.transactionId === targetId)
+                : undefined;
+              if (!otherBank && !otherCc) {
+                return yield* Effect.fail(
+                  new FinanceNotFoundError({
+                    message: `Counter transaction #${targetId} not found.`,
+                  }),
+                );
+              }
+
+              // Determine from -> to direction: bank debit is always "from", bank credit or CC payment is "to"
+              let fromId: number;
+              let toId: number;
+              let defaultDesc: string;
+
+              if (bt && bt.amountCents < 0) {
+                fromId = bt.transactionId;
+                toId = targetId;
+                defaultDesc = bt.description;
+              } else if (otherBank && otherBank.amountCents < 0) {
+                fromId = otherBank.transactionId;
+                toId = transactionId;
+                defaultDesc = otherBank.description;
+              } else {
+                return yield* Effect.fail(
+                  new FinanceValidationError({
+                    message:
+                      "Self-transfer link requires a bank debit as the source transaction.",
+                  }),
+                );
+              }
+
+              const desc =
+                (params.transferDescription ?? "").trim() || defaultDesc;
+              yield* repo.setSelfTransferLink({
+                fromTransactionId: fromId,
+                toTransactionId: toId,
+                description: desc,
+              });
+            }
+          }
+
+          // Reload updated detail
+          return yield* Effect.suspend(() =>
+            Effect.gen(function* () {
+              const [
+                b2,
+                c2,
+                accounts,
+                creditCards,
+                transfers,
+                categories,
+              ] = yield* Effect.all([
+                repo.listAllBankTransactions(),
+                repo.listAllCreditCardTransactions(),
+                repo.listAccountSummaries(),
+                repo.listCreditCardSummaries(),
+                repo.listSelfTransfers(),
+                repo.listDistinctExpenseCategories(),
+              ]);
+
+              const accountMap = new Map(accounts.map((a) => [a.id, a]));
+              const cardMap = new Map(creditCards.map((c) => [c.id, c]));
+
+              const toCandidate = (
+                txnId: number,
+              ): SelfTransferCandidate | null => {
+                const b = b2.find((t) => t.transactionId === txnId);
+                if (b) {
+                  const acct = accountMap.get(b.accountId);
+                  return {
+                    transactionId: b.transactionId,
+                    sourceType: "bank",
+                    sourceId: b.accountId,
+                    sourceName: acct
+                      ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                      : `Account #${b.accountId}`,
+                    date: toDateKey(b.occurredAt),
+                    amountCents: b.amountCents,
+                    description: b.description,
+                  };
+                }
+                const c = c2.find((t) => t.transactionId === txnId);
+                if (c) {
+                  const card = cardMap.get(c.creditCardId);
+                  return {
+                    transactionId: c.transactionId,
+                    sourceType: "credit_card",
+                    sourceId: c.creditCardId,
+                    sourceName: card
+                      ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                      : `Card #${c.creditCardId}`,
+                    date: toDateKey(c.date),
+                    amountCents: c.amountCents,
+                    description: c.description,
+                  };
+                }
+                return null;
+              };
+
+              const linkedTransfer =
+                transfers.find(
+                  (st) =>
+                    st.fromTransactionId === transactionId ||
+                    st.toTransactionId === transactionId,
+                ) ?? null;
+              const counterpartId = linkedTransfer
+                ? linkedTransfer.fromTransactionId === transactionId
+                  ? linkedTransfer.toTransactionId
+                  : linkedTransfer.fromTransactionId
+                : null;
+              const linkedCounterpart =
+                counterpartId !== null ? toCandidate(counterpartId) : null;
+
+              const updatedBt = b2.find(
+                (t) => t.transactionId === transactionId,
+              );
+              if (updatedBt) {
+                const acct = accountMap.get(updatedBt.accountId);
+                return {
+                  item: {
+                    transactionId: updatedBt.transactionId,
+                    rowId: updatedBt.id,
+                    sourceType: "bank" as const,
+                    sourceId: updatedBt.accountId,
+                    sourceName: acct
+                      ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                      : `Account #${updatedBt.accountId}`,
+                    date: toDateKey(updatedBt.occurredAt),
+                    rawOccurredAt: updatedBt.occurredAt,
+                    postedDate: null,
+                    description: updatedBt.description,
+                    notes: updatedBt.notes,
+                    amountCents: updatedBt.amountCents,
+                    category: updatedBt.expensePrimaryCategory,
+                    transactionType:
+                      linkedTransfer !== null
+                        ? ("self-transfer" as const)
+                        : updatedBt.transactionType,
+                    canEditType: true,
+                    canEditCategory: updatedBt.amountCents <= 0,
+                    isLinked: linkedTransfer !== null,
+                    linkedTransactionId: counterpartId,
+                    datasource: updatedBt.datasource,
+                    runningBalanceCents: 0,
+                  },
+                  linkedTransfer,
+                  linkedCounterpart,
+                  candidates: findBankSelfTransferCandidates({
+                    accountId: updatedBt.accountId,
+                    occurredAt: updatedBt.occurredAt,
+                    amountCents: updatedBt.amountCents,
+                    allBankTransactions: b2,
+                    allCreditCardTransactions: c2,
+                    accountMap,
+                    cardMap,
+                  }),
+                  categories,
+                };
+              }
+
+              const updatedCt = c2.find(
+                (t) => t.transactionId === transactionId,
+              )!;
+              const card = cardMap.get(updatedCt.creditCardId);
+              return {
+                item: {
+                  transactionId: updatedCt.transactionId,
+                  rowId: updatedCt.id,
+                  sourceType: "credit_card" as const,
+                  sourceId: updatedCt.creditCardId,
+                  sourceName: card
+                    ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                    : `Card #${updatedCt.creditCardId}`,
+                  date: toDateKey(updatedCt.date),
+                  rawOccurredAt: updatedCt.date,
+                  postedDate: updatedCt.postedDate,
+                  description: updatedCt.description,
+                  notes: "",
+                  amountCents: updatedCt.amountCents,
+                  category: updatedCt.expensePrimaryCategory,
+                  transactionType:
+                    updatedCt.amountCents > 0
+                      ? ("charge" as const)
+                      : linkedTransfer !== null
+                        ? ("self-transfer" as const)
+                        : ("credit" as const),
+                  canEditType: false,
+                  canEditCategory: updatedCt.amountCents > 0,
+                  isLinked: linkedTransfer !== null,
+                  linkedTransactionId: counterpartId,
+                  datasource: updatedCt.datasource,
+                  runningBalanceCents: 0,
+                },
+                linkedTransfer,
+                linkedCounterpart,
+                candidates: findCreditCardSelfTransferCandidates({
+                  date: updatedCt.date,
+                  amountCents: updatedCt.amountCents,
+                  allBankTransactions: b2,
+                  accountMap,
+                }),
+                categories,
+              };
+            }),
+          );
+        }),
+
+      stageAutoLinkSelfTransfers: () =>
+        Effect.gen(function* () {
+          const [bankTxns, ccTxns, accounts, creditCards, existingLinks] =
+            yield* Effect.all([
+              repo.listAllBankTransactions(),
+              repo.listAllCreditCardTransactions(),
+              repo.listAccountSummaries(),
+              repo.listCreditCardSummaries(),
+              repo.listSelfTransfers(),
+            ]);
+
+          const claimedIds = new Set<number>();
+          for (const st of existingLinks) {
+            claimedIds.add(st.fromTransactionId);
+            claimedIds.add(st.toTransactionId);
+          }
+
+          const bankDebits = [...bankTxns]
+            .filter((t) => t.amountCents < 0)
+            .sort((a, b) => {
+              const d = toDateKey(a.occurredAt).localeCompare(
+                toDateKey(b.occurredAt),
+              );
+              return d !== 0 ? d : a.transactionId - b.transactionId;
+            });
+
+          const bankCredits = bankTxns.filter((t) => t.amountCents > 0);
+          const ccPayments = ccTxns.filter((t) => t.amountCents < 0);
+
+          const stagedPairs: Array<{
+            readonly fromTransactionId: number;
+            readonly toTransactionId: number;
+            readonly description: string;
+            readonly dateDiffDays: number;
+          }> = [];
+
+          for (const debit of bankDebits) {
+            if (claimedIds.has(debit.transactionId)) continue;
+            const absAmt = Math.abs(debit.amountCents);
+            const debitDate = toDateKey(debit.occurredAt);
+
+            let bestToId: number | null = null;
+            let bestDiff = Number.POSITIVE_INFINITY;
+
+            // 1) Credit card payment credits (money transferred TO a credit card)
+            for (const cp of ccPayments) {
+              if (claimedIds.has(cp.transactionId)) continue;
+              if (Math.abs(cp.amountCents) !== absAmt) continue;
+              const diff = dateDiffDays(debitDate, toDateKey(cp.date));
+              if (diff <= SELF_TRANSFER_DATE_WINDOW_DAYS && diff < bestDiff) {
+                bestDiff = diff;
+                bestToId = cp.transactionId;
+              }
+            }
+
+            // 2) Credits in other bank accounts
+            for (const bc of bankCredits) {
+              if (claimedIds.has(bc.transactionId)) continue;
+              if (bc.accountId === debit.accountId) continue;
+              if (bc.amountCents !== absAmt) continue;
+              const diff = dateDiffDays(debitDate, toDateKey(bc.occurredAt));
+              if (diff <= SELF_TRANSFER_DATE_WINDOW_DAYS && diff < bestDiff) {
+                bestDiff = diff;
+                bestToId = bc.transactionId;
+              }
+            }
+
+            if (bestToId !== null) {
+              claimedIds.add(debit.transactionId);
+              claimedIds.add(bestToId);
+              stagedPairs.push({
+                fromTransactionId: debit.transactionId,
+                toTransactionId: bestToId,
+                description: debit.description,
+                dateDiffDays: bestDiff,
+              });
+            }
+          }
+
+          const stagingId = randomUUID();
+          yield* repo.createAutoLinkStaging(stagingId, stagedPairs);
+
+          const accountMap = new Map(accounts.map((a) => [a.id, a]));
+          const cardMap = new Map(creditCards.map((c) => [c.id, c]));
+          const bankById = new Map(bankTxns.map((t) => [t.transactionId, t]));
+          const ccById = new Map(ccTxns.map((t) => [t.transactionId, t]));
+          const rows = (yield* repo.getAutoLinkStagingRows(stagingId)) ?? [];
+
+          const toCand = (txnId: number): SelfTransferCandidate | null => {
+            const b = bankById.get(txnId);
+            if (b) {
+              const acct = accountMap.get(b.accountId);
+              return {
+                transactionId: b.transactionId,
+                sourceType: "bank",
+                sourceId: b.accountId,
+                sourceName: acct
+                  ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                  : `Account #${b.accountId}`,
+                date: toDateKey(b.occurredAt),
+                amountCents: b.amountCents,
+                description: b.description,
+              };
+            }
+            const c = ccById.get(txnId);
+            if (c) {
+              const card = cardMap.get(c.creditCardId);
+              return {
+                transactionId: c.transactionId,
+                sourceType: "credit_card",
+                sourceId: c.creditCardId,
+                sourceName: card
+                  ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                  : `Card #${c.creditCardId}`,
+                date: toDateKey(c.date),
+                amountCents: c.amountCents,
+                description: c.description,
+              };
+            }
+            return null;
+          };
+
+          const pairs: StagedAutoLinkPairView[] = [];
+          for (const r of rows) {
+            const from = toCand(r.fromTransactionId);
+            const to = toCand(r.toTransactionId);
+            if (from && to) {
+              pairs.push({
+                id: r.id,
+                from,
+                to,
+                description: r.description,
+                dateDiffDays: r.dateDiffDays,
+                vetoed: r.vetoed,
+              });
+            }
+          }
+
+          return {
+            stagingId,
+            pairs,
+            approvedCount: pairs.filter((p) => !p.vetoed).length,
+            vetoedCount: pairs.filter((p) => p.vetoed).length,
+          };
+        }),
+
+      getStagedAutoLinkReview: (stagingId) =>
+        Effect.gen(function* () {
+          const rows = yield* repo.getAutoLinkStagingRows(stagingId);
+          if (!rows) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message:
+                  "Staged auto-link session was not found or has already been completed.",
+              }),
+            );
+          }
+          const [bankTxns, ccTxns, accounts, creditCards] = yield* Effect.all([
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+          ]);
+
+          const accountMap = new Map(accounts.map((a) => [a.id, a]));
+          const cardMap = new Map(creditCards.map((c) => [c.id, c]));
+          const bankById = new Map(bankTxns.map((t) => [t.transactionId, t]));
+          const ccById = new Map(ccTxns.map((t) => [t.transactionId, t]));
+
+          const toCand = (txnId: number): SelfTransferCandidate | null => {
+            const b = bankById.get(txnId);
+            if (b) {
+              const acct = accountMap.get(b.accountId);
+              return {
+                transactionId: b.transactionId,
+                sourceType: "bank",
+                sourceId: b.accountId,
+                sourceName: acct
+                  ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                  : `Account #${b.accountId}`,
+                date: toDateKey(b.occurredAt),
+                amountCents: b.amountCents,
+                description: b.description,
+              };
+            }
+            const c = ccById.get(txnId);
+            if (c) {
+              const card = cardMap.get(c.creditCardId);
+              return {
+                transactionId: c.transactionId,
+                sourceType: "credit_card",
+                sourceId: c.creditCardId,
+                sourceName: card
+                  ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                  : `Card #${c.creditCardId}`,
+                date: toDateKey(c.date),
+                amountCents: c.amountCents,
+                description: c.description,
+              };
+            }
+            return null;
+          };
+
+          const pairs: StagedAutoLinkPairView[] = [];
+          for (const r of rows) {
+            const from = toCand(r.fromTransactionId);
+            const to = toCand(r.toTransactionId);
+            if (from && to) {
+              pairs.push({
+                id: r.id,
+                from,
+                to,
+                description: r.description,
+                dateDiffDays: r.dateDiffDays,
+                vetoed: r.vetoed,
+              });
+            }
+          }
+
+          return {
+            stagingId,
+            pairs,
+            approvedCount: pairs.filter((p) => !p.vetoed).length,
+            vetoedCount: pairs.filter((p) => p.vetoed).length,
+          };
+        }),
+
+      setStagedAutoLinkVeto: (stagingId, rowId, vetoed) =>
+        Effect.gen(function* () {
+          const updated = yield* repo.setAutoLinkRowVetoed(
+            stagingId,
+            rowId,
+            vetoed,
+          );
+          if (!updated) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Staged link #${rowId} not found.`,
+              }),
+            );
+          }
+          const rows = yield* repo.getAutoLinkStagingRows(stagingId);
+          if (!rows) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: "Staged auto-link session not found.",
+              }),
+            );
+          }
+          const [bankTxns, ccTxns, accounts, creditCards] = yield* Effect.all([
+            repo.listAllBankTransactions(),
+            repo.listAllCreditCardTransactions(),
+            repo.listAccountSummaries(),
+            repo.listCreditCardSummaries(),
+          ]);
+
+          const accountMap = new Map(accounts.map((a) => [a.id, a]));
+          const cardMap = new Map(creditCards.map((c) => [c.id, c]));
+          const bankById = new Map(bankTxns.map((t) => [t.transactionId, t]));
+          const ccById = new Map(ccTxns.map((t) => [t.transactionId, t]));
+
+          const toCand = (txnId: number): SelfTransferCandidate | null => {
+            const b = bankById.get(txnId);
+            if (b) {
+              const acct = accountMap.get(b.accountId);
+              return {
+                transactionId: b.transactionId,
+                sourceType: "bank",
+                sourceId: b.accountId,
+                sourceName: acct
+                  ? `${acct.institutionName} — ${acct.name} (•••• ${acct.lastFour})`
+                  : `Account #${b.accountId}`,
+                date: toDateKey(b.occurredAt),
+                amountCents: b.amountCents,
+                description: b.description,
+              };
+            }
+            const c = ccById.get(txnId);
+            if (c) {
+              const card = cardMap.get(c.creditCardId);
+              return {
+                transactionId: c.transactionId,
+                sourceType: "credit_card",
+                sourceId: c.creditCardId,
+                sourceName: card
+                  ? `${card.issuer} — ${card.name} (•••• ${card.lastFourDigits})`
+                  : `Card #${c.creditCardId}`,
+                date: toDateKey(c.date),
+                amountCents: c.amountCents,
+                description: c.description,
+              };
+            }
+            return null;
+          };
+
+          const pairs: StagedAutoLinkPairView[] = [];
+          for (const r of rows) {
+            const from = toCand(r.fromTransactionId);
+            const to = toCand(r.toTransactionId);
+            if (from && to) {
+              pairs.push({
+                id: r.id,
+                from,
+                to,
+                description: r.description,
+                dateDiffDays: r.dateDiffDays,
+                vetoed: r.vetoed,
+              });
+            }
+          }
+
+          return {
+            stagingId,
+            pairs,
+            approvedCount: pairs.filter((p) => !p.vetoed).length,
+            vetoedCount: pairs.filter((p) => p.vetoed).length,
+          };
+        }),
+
+      commitStagedAutoLinks: (stagingId) =>
+        Effect.gen(function* () {
+          const result = yield* repo.commitAutoLinkStaging(stagingId);
+          if (!result) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message:
+                  "Staged auto-link session was not found or has already been completed.",
+              }),
+            );
+          }
+          return result;
+        }),
+
+      cancelStagedAutoLinks: (stagingId) =>
+        repo.deleteAutoLinkStaging(stagingId),
+
+      listImportedFilenames: () => repo.listImportedFilenames(),
+
+      deleteTransactionsByFilename: (filename) =>
+        Effect.gen(function* () {
+          const trimmed = filename.trim();
+          if (!trimmed) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message: "Please select a file name to delete.",
+              }),
+            );
+          }
+          return yield* repo.deleteTransactionsByFilename(trimmed);
+        }),
+
+      bulkCategorizeTransactions: (transactionIds, category) =>
+        Effect.gen(function* () {
+          const validIds = Array.from(
+            new Set(transactionIds.filter((n) => Number.isInteger(n) && n > 0)),
+          );
+          if (validIds.length === 0) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message: "Select at least one transaction to categorize.",
+              }),
+            );
+          }
+          return yield* repo.bulkUpdateExpenseCategory(
+            validIds,
+            normalizeCategory(category),
+          );
+        }),
+
+      getTransactionRepairOverview: () =>
+        Effect.gen(function* () {
+          const [accounts, creditCards, allBankTxns, allCcTxns, allAdjs] =
+            yield* Effect.all([
+              repo.listAccountSummaries(),
+              repo.listCreditCardSummaries(),
+              repo.listAllBankTransactions(),
+              repo.listAllCreditCardTransactions(),
+              repo.listAllAdjustmentTransactions(),
+            ]);
+
+          const bankByAcct = new Map<number, TransactionRecord[]>();
+          for (const t of allBankTxns) {
+            const list = bankByAcct.get(t.accountId) ?? [];
+            list.push(t);
+            bankByAcct.set(t.accountId, list);
+          }
+          const ccByCard = new Map<number, CreditCardTransactionRecord[]>();
+          for (const t of allCcTxns) {
+            const list = ccByCard.get(t.creditCardId) ?? [];
+            list.push(t);
+            ccByCard.set(t.creditCardId, list);
+          }
+          const adjByKey = new Map<string, AdjustmentTransactionRecord[]>();
+          for (const a of allAdjs) {
+            const k = `${a.accountType}:${a.accountId}`;
+            const list = adjByKey.get(k) ?? [];
+            list.push(a);
+            adjByKey.set(k, list);
+          }
+
+          const cards: AccountRepairCard[] = [
+            ...accounts.map((acct) =>
+              buildAccountDiagnosis(
+                "bank",
+                acct.id,
+                acct.name,
+                acct.institutionName,
+                acct.lastFour,
+                acct.openingBalanceCents,
+                acct.currentBalanceCents,
+                bankByAcct.get(acct.id) ?? [],
+                [],
+                adjByKey.get(`bank:${acct.id}`) ?? [],
+              ).card,
+            ),
+            ...creditCards.map((card) =>
+              buildAccountDiagnosis(
+                "credit_card",
+                card.id,
+                card.name,
+                card.issuer,
+                card.lastFourDigits,
+                card.openingBalanceCents,
+                card.currentBalanceCents,
+                [],
+                ccByCard.get(card.id) ?? [],
+                adjByKey.get(`credit_card:${card.id}`) ?? [],
+              ).card,
+            ),
+          ];
+
+          // Sort accounts with issues first, then by institution + name
+          cards.sort((a, b) => {
+            if (a.issues.length !== b.issues.length) {
+              return b.issues.length - a.issues.length;
+            }
+            const instDiff = a.institutionName.localeCompare(b.institutionName);
+            if (instDiff !== 0) return instDiff;
+            return a.name.localeCompare(b.name);
+          });
+
+          return cards;
+        }),
+
+      diagnoseAccountBalance: (accountType, accountId) =>
+        Effect.gen(function* () {
+          if (accountType === "bank") {
+            const acct = yield* repo.getAccountSummaryById(accountId);
+            if (!acct) {
+              return yield* Effect.fail(
+                new FinanceNotFoundError({
+                  message: `Account #${accountId} not found.`,
+                }),
+              );
+            }
+            const [txns, adjs] = yield* Effect.all([
+              repo.listTransactionsForAccount(accountId),
+              repo.listAdjustmentTransactionsForAccount("bank", accountId),
+            ]);
+            return buildAccountDiagnosis(
+              "bank",
+              acct.id,
+              acct.name,
+              acct.institutionName,
+              acct.lastFour,
+              acct.openingBalanceCents,
+              acct.currentBalanceCents,
+              txns,
+              [],
+              adjs,
+            );
+          }
+
+          const card = yield* repo.getCreditCardSummaryById(accountId);
+          if (!card) {
+            return yield* Effect.fail(
+              new FinanceNotFoundError({
+                message: `Credit card #${accountId} not found.`,
+              }),
+            );
+          }
+          const [txns, adjs] = yield* Effect.all([
+            repo.listTransactionsForCreditCard(accountId),
+            repo.listAdjustmentTransactionsForAccount("credit_card", accountId),
+          ]);
+          return buildAccountDiagnosis(
+            "credit_card",
+            card.id,
+            card.name,
+            card.issuer,
+            card.lastFourDigits,
+            card.openingBalanceCents,
+            card.currentBalanceCents,
+            [],
+            txns,
+            adjs,
+          );
+        }),
+
+      insertCorrectiveTransaction: (params) =>
+        Effect.gen(function* () {
+          const amountCents = parseDollarsToCents(params.amountDollars);
+          if (amountCents === null || amountCents === 0) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message: "Amount must be a non-zero dollar amount (e.g. -50.00 or 25.00).",
+              }),
+            );
+          }
+          const ymd = params.date.trim().slice(0, 10);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message: "Date must be a valid YYYY-MM-DD date.",
+              }),
+            );
+          }
+          const description = params.description.trim();
+          if (!description) {
+            return yield* Effect.fail(
+              new FinanceValidationError({
+                message: "Description is required.",
+              }),
+            );
+          }
+          return yield* repo.insertCorrectiveTransaction({
+            kind: params.kind,
+            accountType: params.accountType,
+            accountId: params.accountId,
+            date: ymd,
+            amountCents,
+            description,
+            expensePrimaryCategory: normalizeCategory(
+              params.expensePrimaryCategory,
+            ),
+            afterTransactionId: params.afterTransactionId ?? null,
+            beforeTransactionId: params.beforeTransactionId ?? null,
+          });
+        }),
+
+      swapTransactionSortOrder: (params) =>
+        repo.swapTransactionSortOrder(params),
     } satisfies FinanceServiceApi;
   }),
 );

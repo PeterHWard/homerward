@@ -9,6 +9,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "sync-dev": "bash deployment/sync-dev.sh",
     "manage-user": "sh -c 'if [ -f src/scripts/manage-user.ts ]; then exec ./node_modules/.bin/tsx src/scripts/manage-user.ts \"$@\"; else exec node dist/scripts/manage-user.js \"$@\"; fi' --"
   },
   "dependencies": {

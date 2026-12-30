@@ -122,11 +122,41 @@ export const renderExpensesVsBalanceCard = (
     })
     .join("");
 
+  const hoverZones = series.points
+    .map((pt, idx) => {
+      const x = padLeft + idx * stepX;
+      const href = `/finance/transactions?from=${encodeURIComponent(pt.weekStart)}&to=${encodeURIComponent(pt.weekEnd)}`;
+      const rangeLabel = `${formatShortAxisDate(pt.weekStart)} – ${formatDisplayDateTime(pt.weekEnd)}`;
+      const expStr = formatCurrencyCents(pt.expenseCents);
+      const balStr = formatCurrencyCents(pt.bankBalanceCents);
+      const tooltip = `Week ${pt.weekStart} to ${pt.weekEnd}\nExpenses: ${expStr}\nBank Balance: ${balStr}\nClick to view transactions`;
+      return `<a href="${escapeHtml(href)}" class="hw-chart-week-link" data-week-range="${escapeHtml(rangeLabel)}" data-week-expense="${escapeHtml(expStr)}" data-week-balance="${escapeHtml(balStr)}" data-week-href="${escapeHtml(href)}">
+        <rect x="${x.toFixed(1)}" y="${padTop}" width="${stepX.toFixed(1)}" height="${plotH}" fill="#1971c2" fill-opacity="0" class="hw-chart-hit">
+          <title>${escapeHtml(tooltip)}</title>
+        </rect>
+      </a>`;
+    })
+    .join("");
+
+  const latestPt = series.points[series.points.length - 1];
+  const initialRange = latestPt
+    ? `${formatShortAxisDate(latestPt.weekStart)} – ${formatDisplayDateTime(latestPt.weekEnd)}`
+    : "—";
+  const initialExpense = latestPt
+    ? formatCurrencyCents(latestPt.expenseCents)
+    : "$0.00";
+  const initialBalance = latestPt
+    ? formatCurrencyCents(latestPt.bankBalanceCents)
+    : "$0.00";
+  const initialHref = latestPt
+    ? `/finance/transactions?from=${encodeURIComponent(latestPt.weekStart)}&to=${encodeURIComponent(latestPt.weekEnd)}`
+    : "/finance/transactions";
+
   return `<section id="expenses-vs-balance-card" class="card shadow-sm mb-4">
     <div class="card-header bg-white py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
       <div>
         <h2 class="h5 mb-0 fw-semibold">Weekly Expenses vs. Bank Balance</h2>
-        <div class="text-muted small">Last ${series.weeks} weeks &middot; Expenses include bank debits &amp; credit card charges (excluding credit card payments)</div>
+        <div class="text-muted small">Last ${series.weeks} weeks &middot; Hover or click any week to inspect and open transactions</div>
       </div>
       <div class="d-flex flex-wrap align-items-center gap-3">
         <span class="small d-inline-flex align-items-center gap-1">
@@ -155,8 +185,17 @@ export const renderExpensesVsBalanceCard = (
           <div class="fs-5 fw-bold text-primary summary-value">${escapeHtml(formatCurrencyCents(series.latestBankBalanceCents))}</div>
         </div>
       </div>
+      <div id="chart-week-inspector" class="d-flex flex-wrap justify-content-between align-items-center gap-2 px-3 py-2 mb-2 bg-light border rounded small">
+        <div class="d-flex flex-wrap align-items-center gap-3">
+          <span><strong>Week:</strong> <span data-inspector-range>${escapeHtml(initialRange)}</span></span>
+          <span><strong>Expenses:</strong> <span class="text-danger fw-semibold" data-inspector-expense>${escapeHtml(initialExpense)}</span></span>
+          <span><strong>Bank Balance:</strong> <span class="text-primary fw-semibold" data-inspector-balance>${escapeHtml(initialBalance)}</span></span>
+        </div>
+        <a class="text-decoration-none fw-semibold" data-inspector-link href="${escapeHtml(initialHref)}">View transactions &rarr;</a>
+      </div>
       <div class="w-100 overflow-x-auto">
         <svg
+          id="expenses-vs-balance-svg"
           viewBox="0 0 ${width} ${height}"
           class="w-100"
           style="min-width: 560px; height: auto; max-height: 290px;"
@@ -171,10 +210,45 @@ export const renderExpensesVsBalanceCard = (
               : ""
           }
           ${balanceDots}
+          ${hoverZones}
           ${xTicks}
         </svg>
       </div>
     </div>
+    <script>
+      (() => {
+        const card = document.getElementById("expenses-vs-balance-card");
+        if (!card || card.dataset.bound === "1") return;
+        card.dataset.bound = "1";
+        const rangeEl = card.querySelector("[data-inspector-range]");
+        const expEl = card.querySelector("[data-inspector-expense]");
+        const balEl = card.querySelector("[data-inspector-balance]");
+        const linkEl = card.querySelector("[data-inspector-link]");
+        let activeRect = null;
+        const activate = (anchor) => {
+          if (activeRect) activeRect.setAttribute("fill-opacity", "0");
+          const rect = anchor.querySelector("rect.hw-chart-hit");
+          if (rect) {
+            rect.setAttribute("fill-opacity", "0.10");
+            activeRect = rect;
+          }
+          if (rangeEl) rangeEl.textContent = anchor.dataset.weekRange || "";
+          if (expEl) expEl.textContent = anchor.dataset.weekExpense || "";
+          if (balEl) balEl.textContent = anchor.dataset.weekBalance || "";
+          if (linkEl && anchor.dataset.weekHref) {
+            linkEl.setAttribute("href", anchor.dataset.weekHref);
+          }
+        };
+        card.addEventListener("mouseover", (e) => {
+          const anchor = e.target && e.target.closest ? e.target.closest("a.hw-chart-week-link") : null;
+          if (anchor) activate(anchor);
+        });
+        card.addEventListener("focusin", (e) => {
+          const anchor = e.target && e.target.closest ? e.target.closest("a.hw-chart-week-link") : null;
+          if (anchor) activate(anchor);
+        });
+      })();
+    </script>
   </section>`;
 };
 

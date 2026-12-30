@@ -136,10 +136,13 @@ export const isSyntheticOpeningBalance = (
 };
 
 const CC_PAYMENT_CATEGORY_REGEX =
-  /^(?:credit\s*card\s*payment|cc\s*payment|card\s*payment)$/i;
+  /^(?:credit\s*card\s*payments?|cc\s*payments?|card\s*payments?|debt\s*payments?)$/i;
 
 const CC_PAYMENT_DESC_REGEX =
   /(?:credit\s*card\s*(?:pay|pmt|autopay|epay|bill)|card\s*(?:autopay|payment|pmt|epay)|(?:chase\s*credit|capital\s*one|amex|american\s*express|citi\s*card|discover\s*(?:card|e-?payment)|barclaycard|apple\s*card|sofi\s*credit)\b.*(?:pay|pmt|autopay|epay|bill|ach)|(?:autopay|online\s*payment|bill\s*pay).*(?:credit\s*card|amex|capital\s*one|chase\s*card|citi\s*card|discover))/i;
+
+const CC_PAYMENT_NOTES_REGEX =
+  /\b(?:credit\s*card\s*payments?|cc\s*payments?|card\s*payments?)\b/i;
 
 const PAYMENT_WORD_REGEX = /\b(?:pay|payment|pmt|autopay|epay|billpay|ach)\b/i;
 
@@ -147,7 +150,7 @@ export const isBankCreditCardPayment = (
   txn: Pick<
     TransactionRecord,
     "amountCents" | "description" | "expensePrimaryCategory" | "isCreditCardPayment"
-  >,
+  > & { readonly notes?: string },
   trackedIssuers: ReadonlyArray<string> = [],
 ): boolean => {
   if (txn.amountCents >= 0) return false;
@@ -156,6 +159,9 @@ export const isBankCreditCardPayment = (
     txn.expensePrimaryCategory &&
     CC_PAYMENT_CATEGORY_REGEX.test(txn.expensePrimaryCategory.trim())
   ) {
+    return true;
+  }
+  if (txn.notes && CC_PAYMENT_NOTES_REGEX.test(txn.notes)) {
     return true;
   }
   const desc = txn.description.trim();
@@ -175,14 +181,47 @@ export const isBankCreditCardPayment = (
   return false;
 };
 
+const SELF_TRANSFER_CATEGORY_REGEX =
+  /^(?:transfers?|internal\s*transfers?|account\s*transfers?|debt\s*payments?|credit\s*card\s*payments?)$/i;
+
+const SELF_TRANSFER_DESC_REGEX =
+  /\b(?:transfer|xfer|internal\s*transfer|online\s*transfer|ach\s*transfer|savings\s*transfer|checking\s*transfer|vault\s*transfer|to\s*savings|to\s*checking|from\s*savings|from\s*checking)\b/i;
+
+export const isSuspectedBankSelfTransferText = (
+  txn: Pick<
+    TransactionRecord,
+    "amountCents" | "description" | "expensePrimaryCategory" | "isCreditCardPayment"
+  > & { readonly notes?: string },
+  trackedIssuers: ReadonlyArray<string> = [],
+): boolean => {
+  if (txn.amountCents >= 0) return false;
+  if (isBankCreditCardPayment(txn, trackedIssuers)) return true;
+  if (
+    txn.expensePrimaryCategory &&
+    SELF_TRANSFER_CATEGORY_REGEX.test(txn.expensePrimaryCategory.trim())
+  ) {
+    return true;
+  }
+  if (SELF_TRANSFER_DESC_REGEX.test(txn.description.trim())) return true;
+  if (
+    txn.notes &&
+    (/\bTRANSFER\b/i.test(txn.notes) || CC_PAYMENT_NOTES_REGEX.test(txn.notes))
+  ) {
+    return true;
+  }
+  return false;
+};
+
 export const isBankExpense = (
   txn: Pick<
     TransactionRecord,
     "amountCents" | "description" | "expensePrimaryCategory" | "isCreditCardPayment"
-  >,
+  > & { readonly transactionType?: TransactionRecord["transactionType"] },
   trackedIssuers: ReadonlyArray<string> = [],
 ): boolean =>
   txn.amountCents < 0 &&
+  txn.transactionType !== "self-transfer" &&
+  txn.transactionType !== "credit" &&
   !isSyntheticOpeningBalance(txn) &&
   !isBankCreditCardPayment(txn, trackedIssuers);
 
@@ -190,7 +229,11 @@ export const computeWeeklyExpensesVsBalance = (
   bankTransactions: ReadonlyArray<TransactionRecord>,
   creditCardTransactions: ReadonlyArray<CreditCardTransactionRecord>,
   trackedIssuers: ReadonlyArray<string>,
-  options?: { readonly weeks?: number; readonly now?: Date },
+  options?: {
+    readonly weeks?: number;
+    readonly now?: Date;
+    readonly initialBankBalanceCents?: number;
+  },
 ): WeeklyExpensesVsBalanceSeries => {
   const weeks = Math.max(1, options?.weeks ?? 52);
   const now = options?.now ?? new Date();
@@ -228,7 +271,7 @@ export const computeWeeklyExpensesVsBalance = (
     .sort((a, b) => a.ymd.localeCompare(b.ymd));
 
   let bankIdx = 0;
-  let runningBankBalance = 0;
+  let runningBankBalance = options?.initialBankBalanceCents ?? 0;
   for (const bucket of buckets) {
     while (bankIdx < sortedBank.length && sortedBank[bankIdx]!.ymd <= bucket.weekEnd) {
       runningBankBalance += sortedBank[bankIdx]!.amountCents;

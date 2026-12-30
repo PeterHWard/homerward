@@ -12,6 +12,7 @@ import {
   formatCurrencyCents,
   toDateTimeLocalValue,
 } from "../../views/html.js";
+import { renderAdminPage } from "./admin-views.js";
 import {
   renderExpensesReportPage,
   renderExpensesVsBalanceCard,
@@ -21,20 +22,44 @@ import {
   getDefaultExpensesDateRange,
   parseExpensesReportQuery,
 } from "./expenses.js";
+import { RelayImportService } from "./relay.js";
+import {
+  renderRelayImportModal,
+  renderRelayStagingReviewPage,
+} from "./relay-views.js";
+import {
+  renderDiagnoseAccountPage,
+  renderDiagnoseWorkspace,
+  renderInsertCorrectiveModal,
+  renderTransactionRepairOverviewPage,
+} from "./repair-views.js";
 import { FinanceService } from "./service.js";
+import {
+  renderAutoLinkReviewPage,
+  renderAutoLinkWorkspace,
+  renderBulkCategorizeModal,
+  renderBulkDeleteByFileModal,
+  renderTransactionDetailModal,
+  renderTransactionsGridTable,
+  renderTransactionsPage,
+} from "./transactions-view.js";
 import {
   renderCreateCreditCardModal,
   renderCreateCreditCardTransactionModal,
   renderCreditCardDetailPage,
   renderCreditCardHeaderCard,
   renderCreditCardRecentImportsCard,
+  renderCreditCardSettingsModal,
   renderCreditCardTransactionsTable,
+  renderCreditCardUploadModal,
   renderStagedCreditCardImportReviewPage,
   renderStagedCreditCardImportWorkspace,
 } from "./credit-card-views.js";
 import {
   renderAccountDetailPage,
   renderAccountHeaderCard,
+  renderAccountSettingsModal,
+  renderAccountUploadModal,
   renderBankCardsGrid,
   renderCreateAccountModal,
   renderCreateTransactionModal,
@@ -108,6 +133,7 @@ const parseCsvUploadForm = (
     readonly filename: string;
     readonly includePending: boolean;
     readonly seedOpeningBalance: boolean;
+    readonly isCurrent: boolean;
   },
   Error
 > =>
@@ -129,11 +155,16 @@ const parseCsvUploadForm = (
         throw new Error("Please select a non-empty CSV file to upload.");
       }
       const csvText = await fileEntry.text();
+      const isCurrentPresent = formData.get("isCurrentPresent") === "1";
+      const isCurrent = isCurrentPresent
+        ? formData.get("isCurrent") === "true"
+        : formData.get("isCurrent") !== "false";
       return {
         csvText,
         filename: fileEntry.name || "upload.csv",
         includePending: formData.get("includePending") === "true",
-        seedOpeningBalance: formData.get("seedOpeningBalance") === "true",
+        seedOpeningBalance: formData.get("seedOpeningBalance") !== "false",
+        isCurrent,
       };
     },
     catch: (cause) =>
@@ -159,6 +190,7 @@ const parseCreditCardCsvUploadForm = (
     readonly csvText: string;
     readonly filename: string;
     readonly expectedBalanceDollars: string;
+    readonly isCurrent: boolean;
   },
   Error
 > =>
@@ -181,11 +213,16 @@ const parseCreditCardCsvUploadForm = (
       }
       const csvText = await fileEntry.text();
       const expectedBalanceRaw = formData.get("expectedBalance");
+      const isCurrentPresent = formData.get("isCurrentPresent") === "1";
+      const isCurrent = isCurrentPresent
+        ? formData.get("isCurrent") === "true"
+        : formData.get("isCurrent") !== "false";
       return {
         csvText,
         filename: fileEntry.name || "credit-card.csv",
         expectedBalanceDollars:
           typeof expectedBalanceRaw === "string" ? expectedBalanceRaw : "",
+        isCurrent,
       };
     },
     catch: (cause) =>
@@ -197,7 +234,168 @@ const toDateInputToday = (now: Date = new Date()): string => {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 };
 
-export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
+export const financeRoutes: ReadonlyArray<
+  Route<FinanceService | RelayImportService>
+> = [
+  {
+    method: "GET",
+    pattern: "/admin",
+    handler: ({ res, url, user }) =>
+      Effect.gen(function* () {
+        if (user && !user.roles.includes("ADMIN")) {
+          yield* sendText(
+            res,
+            403,
+            "text/plain; charset=utf-8",
+            "Forbidden: ADMIN role required",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const institutions = yield* service.listInstitutions();
+        const errorMsg = url.searchParams.get("error");
+        const noticeMsg = url.searchParams.get("notice");
+        const alert = errorMsg
+          ? { kind: "danger" as const, message: errorMsg }
+          : noticeMsg
+            ? { kind: "success" as const, message: noticeMsg }
+            : undefined;
+        yield* sendHtml(
+          res,
+          200,
+          renderAdminPage({ institutions, user, alert }),
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/admin/institutions",
+    handler: ({ req, res, user }) =>
+      Effect.gen(function* () {
+        if (user && !user.roles.includes("ADMIN")) {
+          yield* sendText(
+            res,
+            403,
+            "text/plain; charset=utf-8",
+            "Forbidden: ADMIN role required",
+          );
+          return;
+        }
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .createInstitution({
+            name: form.get("name") ?? "",
+            loginUrl: form.get("loginUrl") ?? "",
+          })
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/admin?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/admin?notice=${encodeURIComponent(`Added institution "${outcome.right.name}".`)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/admin/institutions/:id",
+    handler: ({ req, res, params, user }) =>
+      Effect.gen(function* () {
+        if (user && !user.roles.includes("ADMIN")) {
+          yield* sendText(
+            res,
+            403,
+            "text/plain; charset=utf-8",
+            "Forbidden: ADMIN role required",
+          );
+          return;
+        }
+        const id = parsePositiveInt(params.id);
+        if (!id) {
+          yield* sendRedirect(
+            res,
+            `/admin?error=${encodeURIComponent("Institution not found.")}`,
+            303,
+          );
+          return;
+        }
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .updateInstitution(id, {
+            name: form.get("name") ?? "",
+            loginUrl: form.get("loginUrl") ?? "",
+          })
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/admin?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/admin?notice=${encodeURIComponent(`Updated institution "${outcome.right.name}".`)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/admin/institutions/:id/delete",
+    handler: ({ res, params, user }) =>
+      Effect.gen(function* () {
+        if (user && !user.roles.includes("ADMIN")) {
+          yield* sendText(
+            res,
+            403,
+            "text/plain; charset=utf-8",
+            "Forbidden: ADMIN role required",
+          );
+          return;
+        }
+        const id = parsePositiveInt(params.id);
+        if (!id) {
+          yield* sendRedirect(
+            res,
+            `/admin?error=${encodeURIComponent("Institution not found.")}`,
+            303,
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .deleteInstitution(id)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/admin?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/admin?notice=${encodeURIComponent("Institution deleted.")}`,
+          303,
+        );
+      }),
+  },
   {
     method: "GET",
     pattern: "/finance",
@@ -211,6 +409,13 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
           service.getDashboard({ search, staleOnly, now }),
           service.getWeeklyExpensesVsBalance({ weeks: 52, now }),
         ]);
+        const errorMsg = url.searchParams.get("error");
+        const noticeMsg = url.searchParams.get("notice");
+        const alert = errorMsg
+          ? { kind: "danger" as const, message: errorMsg }
+          : noticeMsg
+            ? { kind: "success" as const, message: noticeMsg }
+            : undefined;
         yield* sendHtml(
           res,
           200,
@@ -218,11 +423,942 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             summary,
             weeklyChart,
             user,
+            alert,
             search,
             staleOnly,
             now,
           }),
         );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/modal/relay-import",
+    handler: ({ req, res }) =>
+      streamSse(req, res, (sse) => {
+        sse.patchElements(renderRelayImportModal());
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/imports/relay",
+    handler: ({ req, res, user }) =>
+      Effect.gen(function* () {
+        const userId = user?.id ?? 0;
+        const parsedForm = yield* parseCsvUploadForm(req).pipe(Effect.either);
+        if (parsedForm._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance?error=${encodeURIComponent(parsedForm.left.message)}`,
+            303,
+          );
+          return;
+        }
+        const relay = yield* RelayImportService;
+        const outcome = yield* relay
+          .stageRelayCsv({
+            userId,
+            csvText: parsedForm.right.csvText,
+            filename: parsedForm.right.filename,
+            includePending: parsedForm.right.includePending,
+          })
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/finance/imports/relay/stage/${encodeURIComponent(outcome.right.stagingId)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/imports/relay/stage/:stagingId",
+    handler: ({ res, url, params, user }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        if (!stagingId) {
+          yield* sendRedirect(res, "/finance", 303);
+          return;
+        }
+        const relay = yield* RelayImportService;
+        const outcome = yield* relay
+          .getRelayStagingReview(user?.id ?? 0, stagingId)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        const errorMsg = url.searchParams.get("error");
+        const noticeMsg = url.searchParams.get("notice");
+        const alert = errorMsg
+          ? { kind: "danger" as const, message: errorMsg }
+          : noticeMsg
+            ? { kind: "success" as const, message: noticeMsg }
+            : undefined;
+        const summaryRequested = url.searchParams.get("summary") === "1";
+        const rawStep = url.searchParams.get("step");
+        let activeStepIndex: number | null = null;
+        if (!summaryRequested && outcome.right.accounts.length > 0) {
+          if (rawStep !== null) {
+            const parsedStep = Number.parseInt(rawStep, 10);
+            if (
+              !Number.isNaN(parsedStep) &&
+              parsedStep >= 0 &&
+              parsedStep < outcome.right.accounts.length
+            ) {
+              activeStepIndex = parsedStep;
+            }
+          } else {
+            // Auto-open modal on the first account needing mapping or balance validation
+            const firstIncomplete = outcome.right.accounts.findIndex(
+              (a) =>
+                a.resolutionStatus === "ambiguous" ||
+                a.resolutionStatus === "unmapped" ||
+                a.balanceStatus === "missing_balance" ||
+                a.balanceStatus === "mismatch",
+            );
+            activeStepIndex = firstIncomplete >= 0 ? firstIncomplete : null;
+          }
+        }
+        yield* sendHtml(
+          res,
+          200,
+          renderRelayStagingReviewPage({
+            review: outcome.right,
+            user,
+            activeStepIndex,
+            alert,
+          }),
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/imports/relay/stage/:stagingId/step",
+    handler: ({ req, res, params, user }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        const base = `/finance/imports/relay/stage/${encodeURIComponent(stagingId)}`;
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const csvAccountName = (form.get("csvAccountName") ?? "").trim();
+        const rawTarget = (form.get("target") ?? "").trim();
+        const reportedBalance = form.get("reportedBalance") ?? "";
+        const stepIdxRaw = Number.parseInt(form.get("stepIndex") ?? "0", 10);
+        const currentStep = Number.isNaN(stepIdxRaw) ? 0 : stepIdxRaw;
+
+        if (!stagingId || !csvAccountName || !rawTarget) {
+          yield* sendRedirect(
+            res,
+            `${base}?step=${currentStep}&error=${encodeURIComponent("Please select a target account or Skip.")}`,
+            303,
+          );
+          return;
+        }
+
+        let target:
+          | { readonly kind: "skip" }
+          | { readonly kind: "bank" | "credit_card"; readonly targetId: number };
+        if (rawTarget === "skip") {
+          target = { kind: "skip" };
+        } else {
+          const [kind, idStr] = rawTarget.split(":");
+          const targetId = parsePositiveInt(idStr);
+          if ((kind !== "bank" && kind !== "credit_card") || !targetId) {
+            yield* sendRedirect(
+              res,
+              `${base}?step=${currentStep}&error=${encodeURIComponent("Invalid account selection.")}`,
+              303,
+            );
+            return;
+          }
+          target = { kind, targetId };
+        }
+
+        const relay = yield* RelayImportService;
+        const outcome = yield* relay
+          .updateRelayAccountStep({
+            userId: user?.id ?? 0,
+            stagingId,
+            csvAccountName,
+            target,
+            reportedBalanceDollars: reportedBalance,
+          })
+          .pipe(Effect.either);
+
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `${base}?step=${currentStep}&error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+
+        const nextStep = currentStep + 1;
+        if (nextStep < outcome.right.accounts.length) {
+          yield* sendRedirect(res, `${base}?step=${nextStep}`, 303);
+        } else {
+          yield* sendRedirect(res, `${base}?summary=1`, 303);
+        }
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/imports/relay/stage/:stagingId/mapping",
+    handler: ({ req, res, params, user }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        const base = `/finance/imports/relay/stage/${encodeURIComponent(stagingId)}`;
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const csvAccountName = (form.get("csvAccountName") ?? "").trim();
+        const rawTarget = (form.get("target") ?? "").trim();
+        if (!stagingId || !csvAccountName || !rawTarget) {
+          yield* sendRedirect(
+            res,
+            `${base}?error=${encodeURIComponent("Please select a target account or Skip.")}`,
+            303,
+          );
+          return;
+        }
+
+        let target:
+          | { readonly kind: "skip" }
+          | { readonly kind: "bank" | "credit_card"; readonly targetId: number };
+        if (rawTarget === "skip") {
+          target = { kind: "skip" };
+        } else {
+          const [kind, idStr] = rawTarget.split(":");
+          const targetId = parsePositiveInt(idStr);
+          if ((kind !== "bank" && kind !== "credit_card") || !targetId) {
+            yield* sendRedirect(
+              res,
+              `${base}?error=${encodeURIComponent("Invalid account selection.")}`,
+              303,
+            );
+            return;
+          }
+          target = { kind, targetId };
+        }
+
+        const relay = yield* RelayImportService;
+        const outcome = yield* relay
+          .updateRelayAccountMapping({
+            userId: user?.id ?? 0,
+            stagingId,
+            csvAccountName,
+            target,
+          })
+          .pipe(Effect.either);
+
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `${base}?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `${base}?notice=${encodeURIComponent(`Saved mapping for "${csvAccountName}".`)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/imports/relay/stage/:stagingId/balance",
+    handler: ({ req, res, params, user }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        const base = `/finance/imports/relay/stage/${encodeURIComponent(stagingId)}`;
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const csvAccountName = (form.get("csvAccountName") ?? "").trim();
+        const reportedBalance = form.get("reportedBalance") ?? "";
+        if (!stagingId || !csvAccountName) {
+          yield* sendRedirect(
+            res,
+            `${base}?error=${encodeURIComponent("Account name is required.")}`,
+            303,
+          );
+          return;
+        }
+
+        const relay = yield* RelayImportService;
+        const outcome = yield* relay
+          .updateRelayAccountBalance({
+            userId: user?.id ?? 0,
+            stagingId,
+            csvAccountName,
+            reportedBalanceDollars: reportedBalance,
+          })
+          .pipe(Effect.either);
+
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `${base}?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `${base}?notice=${encodeURIComponent(`Saved balance for "${csvAccountName}".`)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/imports/relay/stage/:stagingId/commit",
+    handler: ({ req, res, params, user }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        const base = `/finance/imports/relay/stage/${encodeURIComponent(stagingId)}`;
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const skipDuplicates = form.get("skipDuplicates") === "true";
+        const isCurrent =
+          form.get("isCurrentPresent") === "1"
+            ? form.get("isCurrent") === "true"
+            : form.get("isCurrent") !== "false";
+        const forceUpload = form.get("forceUpload") === "true";
+
+        const relay = yield* RelayImportService;
+        const outcome = yield* relay
+          .commitRelayStaging({
+            userId: user?.id ?? 0,
+            stagingId,
+            skipDuplicates,
+            isCurrent,
+            forceUpload,
+          })
+          .pipe(Effect.either);
+
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `${base}?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+
+        const r = outcome.right;
+        const details: string[] = [];
+        if (r.skippedDuplicateCount > 0) {
+          details.push(`${r.skippedDuplicateCount} duplicate(s) skipped`);
+        }
+        if (r.skippedAccountCount > 0) {
+          details.push(`${r.skippedAccountCount} account(s) skipped`);
+        }
+        const summary =
+          details.length > 0
+            ? `Imported ${r.importedCount} transaction(s) across ${r.accountsUpdatedCount} account(s) (${details.join(", ")}).`
+            : `Imported ${r.importedCount} transaction(s) across ${r.accountsUpdatedCount} account(s).`;
+
+        if (r.autoLinkStagingId) {
+          const reviewNotice = `${summary} Review ${r.candidateSelfTransferCount} candidate self-transfer pair(s) below.`;
+          yield* sendRedirect(
+            res,
+            `/finance/transactions/auto-link/stage/${encodeURIComponent(r.autoLinkStagingId)}?notice=${encodeURIComponent(reviewNotice)}`,
+            303,
+          );
+          return;
+        }
+
+        yield* sendRedirect(
+          res,
+          `/finance?notice=${encodeURIComponent(summary)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/imports/relay/stage/:stagingId/cancel",
+    handler: ({ res, params, user }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        if (stagingId) {
+          const relay = yield* RelayImportService;
+          yield* relay
+            .cancelRelayStaging(user?.id ?? 0, stagingId)
+            .pipe(Effect.either);
+        }
+        yield* sendRedirect(
+          res,
+          `/finance?notice=${encodeURIComponent("SoFi Relay import cancelled.")}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/transactions",
+    handler: ({ res, url, user }) =>
+      Effect.gen(function* () {
+        const service = yield* FinanceService;
+        const search = url.searchParams.get("q") ?? "";
+        const from = (url.searchParams.get("from") ?? "").trim();
+        const to = (url.searchParams.get("to") ?? "").trim();
+        const grid = yield* service.getUnifiedTransactionsGrid({
+          search,
+          from: /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : undefined,
+          to: /^\d{4}-\d{2}-\d{2}$/.test(to) ? to : undefined,
+        });
+        const errorMsg = url.searchParams.get("error");
+        const noticeMsg = url.searchParams.get("notice");
+        const alert = errorMsg
+          ? { kind: "danger" as const, message: errorMsg }
+          : noticeMsg
+            ? { kind: "success" as const, message: noticeMsg }
+            : undefined;
+        yield* sendHtml(
+          res,
+          200,
+          renderTransactionsPage({
+            grid,
+            search,
+            from: /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : "",
+            to: /^\d{4}-\d{2}-\d{2}$/.test(to) ? to : "",
+            alert,
+            user,
+          }),
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/transactions/auto-link/stage",
+    handler: ({ res }) =>
+      Effect.gen(function* () {
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .stageAutoLinkSelfTransfers()
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance/transactions?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        if (outcome.right.pairs.length === 0) {
+          yield* service
+            .cancelStagedAutoLinks(outcome.right.stagingId)
+            .pipe(Effect.either);
+          yield* sendRedirect(
+            res,
+            `/finance/transactions?notice=${encodeURIComponent("No unlinked matching self-transfer pairs found.")}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/finance/transactions/auto-link/stage/${encodeURIComponent(outcome.right.stagingId)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/transactions/auto-link/stage/:stagingId",
+    handler: ({ res, url, params, user }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        if (!stagingId) {
+          yield* sendRedirect(res, "/finance/transactions", 303);
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .getStagedAutoLinkReview(stagingId)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance/transactions?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        const errorMsg = url.searchParams.get("error");
+        const noticeMsg = url.searchParams.get("notice");
+        const alert = errorMsg
+          ? { kind: "danger" as const, message: errorMsg }
+          : noticeMsg
+            ? { kind: "success" as const, message: noticeMsg }
+            : undefined;
+        const summaryRequested = url.searchParams.get("summary") === "1";
+        const rawStep = url.searchParams.get("step");
+        let activeStepIndex: number | null = null;
+        if (!summaryRequested && outcome.right.pairs.length > 0) {
+          if (rawStep !== null) {
+            const parsedStep = Number.parseInt(rawStep, 10);
+            activeStepIndex =
+              !Number.isNaN(parsedStep) &&
+              parsedStep >= 0 &&
+              parsedStep < outcome.right.pairs.length
+                ? parsedStep
+                : null;
+          } else {
+            activeStepIndex = 0;
+          }
+        }
+        yield* sendHtml(
+          res,
+          200,
+          renderAutoLinkReviewPage({
+            review: outcome.right,
+            user,
+            activeStepIndex,
+            alert,
+          }),
+        );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/transactions/auto-link/stage/:stagingId/step",
+    handler: ({ req, res, url, params }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        if (!stagingId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Staged session not found",
+          );
+          return;
+        }
+        const summaryRequested = url.searchParams.get("summary") === "1";
+        const rawStep = url.searchParams.get("step");
+        const parsedStep =
+          !summaryRequested && rawStep !== null
+            ? Number.parseInt(rawStep, 10)
+            : null;
+        const activeStep =
+          parsedStep !== null && !Number.isNaN(parsedStep) ? parsedStep : null;
+
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .getStagedAutoLinkReview(stagingId)
+          .pipe(Effect.either);
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(
+            renderAutoLinkWorkspace(outcome.right, activeStep),
+          );
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/transactions/auto-link/stage/:stagingId/rows/:rowId/veto",
+    handler: ({ req, res, url, params }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        const rowId = parsePositiveInt(params.rowId);
+        const vetoed = url.searchParams.get("vetoed") === "true";
+        const advance = url.searchParams.get("advance") === "1";
+        const rawStep = url.searchParams.get("step");
+        if (!stagingId || !rowId) {
+          yield* sendText(
+            res,
+            400,
+            "text/plain; charset=utf-8",
+            "Invalid veto parameters",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .setStagedAutoLinkVeto(stagingId, rowId, vetoed)
+          .pipe(Effect.either);
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          let nextStep: number | null = null;
+          if (advance && rawStep !== null) {
+            const cur = Number.parseInt(rawStep, 10);
+            if (!Number.isNaN(cur) && cur + 1 < outcome.right.pairs.length) {
+              nextStep = cur + 1;
+            }
+          }
+          sse.patchElements(renderFinanceAlert("none"));
+          sse.patchElements(renderAutoLinkWorkspace(outcome.right, nextStep));
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/transactions/auto-link/stage/:stagingId/commit",
+    handler: ({ res, params }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        if (!stagingId) {
+          yield* sendRedirect(res, "/finance/transactions", 303);
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .commitStagedAutoLinks(stagingId)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance/transactions?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        const r = outcome.right;
+        const summary =
+          r.linkedCount === 0 && r.vetoedCount > 0
+            ? `No self-transfers linked (${r.vetoedCount} vetoed).`
+            : r.vetoedCount > 0
+              ? `Linked ${r.linkedCount} self-transfer pair(s) (${r.vetoedCount} vetoed).`
+              : `Linked ${r.linkedCount} self-transfer pair(s).`;
+        yield* sendRedirect(
+          res,
+          `/finance/transactions?notice=${encodeURIComponent(summary)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/transactions/auto-link/stage/:stagingId/cancel",
+    handler: ({ res, params }) =>
+      Effect.gen(function* () {
+        const stagingId = params.stagingId ?? "";
+        if (stagingId) {
+          const service = yield* FinanceService;
+          yield* service.cancelStagedAutoLinks(stagingId).pipe(Effect.either);
+        }
+        yield* sendRedirect(
+          res,
+          `/finance/transactions?notice=${encodeURIComponent("Auto-link cancelled.")}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/transactions/modal/bulk-categorize",
+    handler: ({ req, res }) =>
+      Effect.gen(function* () {
+        const signals = yield* readSignals(req).pipe(
+          Effect.catchAll(() => Effect.succeed({} as Record<string, unknown>)),
+        );
+        const ids = asString(signals.selectedTxnIds)
+          .split(",")
+          .map((s) => Number.parseInt(s.trim(), 10))
+          .filter((n) => Number.isInteger(n) && n > 0);
+        const service = yield* FinanceService;
+        const categories = yield* service.listExpenseCategories();
+        yield* streamSse(req, res, (sse) => {
+          if (ids.length === 0) {
+            sse.patchElements(
+              renderFinanceAlert(
+                "warning",
+                "Select at least one transaction to categorize.",
+              ),
+            );
+            return;
+          }
+          sse.patchElements(renderFinanceAlert("none"));
+          sse.patchElements(
+            renderBulkCategorizeModal({
+              selectedCount: ids.length,
+              categories,
+            }),
+          );
+          sse.patchSignals(JSON.stringify({ bulkCategory: "" }));
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/transactions/bulk-categorize",
+    handler: ({ req, res }) =>
+      Effect.gen(function* () {
+        const service = yield* FinanceService;
+        const signals = yield* readSignals(req);
+        const ids = asString(signals.selectedTxnIds)
+          .split(",")
+          .map((s) => Number.parseInt(s.trim(), 10))
+          .filter((n) => Number.isInteger(n) && n > 0);
+        const category = asString(signals.bulkCategory);
+
+        const outcome = yield* service
+          .bulkCategorizeTransactions(ids, category)
+          .pipe(Effect.either);
+
+        const search = asString(signals.txnGridSearch);
+        const from = asString(signals.txnGridFrom).trim();
+        const to = asString(signals.txnGridTo).trim();
+        const grid =
+          outcome._tag === "Right"
+            ? yield* service.getUnifiedTransactionsGrid({
+                search,
+                from: /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : undefined,
+                to: /^\d{4}-\d{2}-\d{2}$/.test(to) ? to : undefined,
+              })
+            : undefined;
+
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(renderEmptyFinanceModal());
+          sse.patchSignals(
+            JSON.stringify({ selectedTxnIds: "", bulkCategory: "" }),
+          );
+          const label = category.trim()
+            ? `"${category.trim()}"`
+            : "Uncategorized";
+          sse.patchElements(
+            renderFinanceAlert(
+              "success",
+              `Applied category ${label} to ${outcome.right.updatedCount} expense transaction(s).`,
+            ),
+          );
+          if (grid) {
+            sse.patchElements(renderTransactionsGridTable(grid));
+          }
+        });
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/transactions/modal/bulk-delete",
+    handler: ({ req, res }) =>
+      Effect.gen(function* () {
+        const service = yield* FinanceService;
+        const files = yield* service.listImportedFilenames();
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(renderBulkDeleteByFileModal(files));
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/transactions/bulk-delete-by-file",
+    handler: ({ req, res }) =>
+      Effect.gen(function* () {
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const filename = (form.get("filename") ?? "").trim();
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .deleteTransactionsByFilename(filename)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance/transactions?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/finance/transactions?notice=${encodeURIComponent(`Deleted ${outcome.right.deletedCount} transaction(s) imported from "${filename}".`)}`,
+          303,
+        );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/transactions/grid",
+    handler: ({ req, res, url }) =>
+      Effect.gen(function* () {
+        const service = yield* FinanceService;
+        const signals = yield* readSignals(req).pipe(
+          Effect.catchAll(() => Effect.succeed({} as Record<string, unknown>)),
+        );
+        const searchParam = url.searchParams.get("q");
+        const search =
+          searchParam !== null ? searchParam : asString(signals.txnGridSearch);
+        const from = (
+          url.searchParams.get("from") ?? asString(signals.txnGridFrom)
+        ).trim();
+        const to = (
+          url.searchParams.get("to") ?? asString(signals.txnGridTo)
+        ).trim();
+        const grid = yield* service.getUnifiedTransactionsGrid({
+          search,
+          from: /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : undefined,
+          to: /^\d{4}-\d{2}-\d{2}$/.test(to) ? to : undefined,
+        });
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(renderTransactionsGridTable(grid));
+        });
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/transactions/:transactionId/modal",
+    handler: ({ req, res, url, params }) =>
+      Effect.gen(function* () {
+        const transactionId = parsePositiveInt(params.transactionId);
+        if (!transactionId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Transaction not found",
+          );
+          return;
+        }
+        const editMode = url.searchParams.get("edit") === "true";
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .getTransactionModalDetail(transactionId)
+          .pipe(Effect.either);
+
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          const detail = outcome.right;
+          sse.patchElements(
+            renderTransactionDetailModal({ detail, editMode }),
+          );
+          if (editMode) {
+            sse.patchSignals(
+              JSON.stringify({
+                modalTxnType:
+                  detail.item.transactionType === "self-transfer"
+                    ? "self-transfer"
+                    : detail.item.transactionType === "credit"
+                      ? "credit"
+                      : "payment",
+                modalTxnCategory: detail.item.category ?? "",
+                modalLinkedTxnId:
+                  detail.item.linkedTransactionId !== null
+                    ? String(detail.item.linkedTransactionId)
+                    : "",
+                modalTransferDesc: detail.linkedTransfer?.description ?? "",
+              }),
+            );
+          }
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/transactions/:transactionId",
+    handler: ({ req, res, params }) =>
+      Effect.gen(function* () {
+        const transactionId = parsePositiveInt(params.transactionId);
+        if (!transactionId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Transaction not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const signals = yield* readSignals(req);
+
+        const rawType = asString(signals.modalTxnType);
+        const transactionType =
+          rawType === "self-transfer"
+            ? ("self-transfer" as const)
+            : rawType === "credit"
+              ? ("credit" as const)
+              : rawType === "payment"
+                ? ("payment" as const)
+                : undefined;
+
+        const rawLinked = asString(signals.modalLinkedTxnId).trim();
+        const linkedTransactionId =
+          rawLinked.length === 0 ? null : parsePositiveInt(rawLinked);
+
+        const outcome = yield* service
+          .updateTransactionFromModal(transactionId, {
+            transactionType,
+            expensePrimaryCategory: asString(signals.modalTxnCategory),
+            linkedTransactionId,
+            transferDescription: asString(signals.modalTransferDesc),
+          })
+          .pipe(Effect.either);
+
+        const search = asString(signals.txnGridSearch);
+        const from = asString(signals.txnGridFrom).trim();
+        const to = asString(signals.txnGridTo).trim();
+        const grid =
+          outcome._tag === "Right"
+            ? yield* service.getUnifiedTransactionsGrid({
+                search,
+                from: /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : undefined,
+                to: /^\d{4}-\d{2}-\d{2}$/.test(to) ? to : undefined,
+              })
+            : undefined;
+
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(renderFinanceAlert("none"));
+          if (grid) {
+            sse.patchElements(renderTransactionsGridTable(grid));
+          }
+          sse.patchElements(
+            renderTransactionDetailModal({
+              detail: outcome.right,
+              editMode: false,
+              savedNotice: "Transaction updated.",
+            }),
+          );
+        });
       }),
   },
   {
@@ -295,18 +1431,149 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
     method: "GET",
     pattern: "/finance/modal/account",
     handler: ({ req, res }) =>
-      streamSse(req, res, (sse) => {
-        sse.patchElements(renderCreateAccountModal());
-        sse.patchSignals(
-          JSON.stringify({
-            acctName: "",
-            acctInstitution: "",
-            acctLastFour: "",
-            acctType: "checking",
-            acctOpeningBalance: "",
-            acctOpeningAt: toDateTimeLocalValue(new Date()),
-          }),
+      Effect.gen(function* () {
+        const service = yield* FinanceService;
+        const institutions = yield* service.listInstitutions();
+        const firstId = institutions[0] ? String(institutions[0].id) : "";
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(renderCreateAccountModal(institutions));
+          sse.patchSignals(
+            JSON.stringify({
+              acctName: "",
+              acctInstitutionId: firstId,
+              acctLastFour: "",
+              acctType: "checking",
+            }),
+          );
+        });
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/modal/account-upload",
+    handler: ({ req, res, url }) =>
+      Effect.gen(function* () {
+        const accountId = parsePositiveInt(
+          url.searchParams.get("accountId") ?? undefined,
         );
+        if (!accountId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Account not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .getAccountDetail(accountId)
+          .pipe(Effect.either);
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(renderAccountUploadModal(outcome.right.account));
+        });
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/modal/account-settings",
+    handler: ({ req, res, url }) =>
+      Effect.gen(function* () {
+        const accountId = parsePositiveInt(
+          url.searchParams.get("accountId") ?? undefined,
+        );
+        if (!accountId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Account not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .getAccountDetail(accountId)
+          .pipe(Effect.either);
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(renderAccountSettingsModal(outcome.right));
+        });
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/modal/credit-card-upload",
+    handler: ({ req, res, url }) =>
+      Effect.gen(function* () {
+        const creditCardId = parsePositiveInt(
+          url.searchParams.get("creditCardId") ?? undefined,
+        );
+        if (!creditCardId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Credit card not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .getCreditCardDetail(creditCardId)
+          .pipe(Effect.either);
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(renderCreditCardUploadModal(outcome.right.card));
+        });
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/modal/credit-card-settings",
+    handler: ({ req, res, url }) =>
+      Effect.gen(function* () {
+        const creditCardId = parsePositiveInt(
+          url.searchParams.get("creditCardId") ?? undefined,
+        );
+        if (!creditCardId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Credit card not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .getCreditCardDetail(creditCardId)
+          .pipe(Effect.either);
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(renderCreditCardSettingsModal(outcome.right));
+        });
       }),
   },
   {
@@ -367,11 +1634,12 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
         const outcome = yield* service
           .createAccount({
             name: asString(signals.acctName),
-            institutionName: asString(signals.acctInstitution),
+            institutionId:
+              parsePositiveInt(asString(signals.acctInstitutionId)) ??
+              undefined,
+            institutionName: asString(signals.acctInstitution) || undefined,
             lastFour: asString(signals.acctLastFour),
             accountType: asString(signals.acctType) || "checking",
-            openingBalanceDollars: asString(signals.acctOpeningBalance),
-            openingBalanceAt: asString(signals.acctOpeningAt),
           })
           .pipe(Effect.either);
 
@@ -417,9 +1685,15 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
         const direction =
           dirRaw === "credit"
             ? "credit"
-            : dirRaw === "debit"
+            : dirRaw === "debit" || dirRaw === "self-transfer"
               ? "debit"
               : "signed";
+        const transactionType =
+          dirRaw === "self-transfer"
+            ? ("self-transfer" as const)
+            : dirRaw === "credit"
+              ? ("credit" as const)
+              : ("payment" as const);
 
         const outcome = yield* service
           .createTransaction({
@@ -427,6 +1701,7 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             occurredAt: asString(signals.txnOccurredAt),
             amountDollars: asString(signals.txnAmount),
             direction,
+            transactionType,
             description: asString(signals.txnDescription),
             notes: asString(signals.txnNotes),
             expensePrimaryCategory: asString(signals.txnCategory),
@@ -548,6 +1823,7 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             filename: parsedForm.right.filename,
             includePending: parsedForm.right.includePending,
             seedOpeningBalance: parsedForm.right.seedOpeningBalance,
+            isCurrent: parsedForm.right.isCurrent,
           })
           .pipe(Effect.either);
 
@@ -706,6 +1982,54 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
   },
   {
     method: "POST",
+    pattern:
+      "/finance/accounts/:id/imports/stage/:stagingId/rows/:rowId/self-transfer",
+    handler: ({ req, res, url, params }) =>
+      Effect.gen(function* () {
+        const id = parsePositiveInt(params.id);
+        const stagingId = params.stagingId ?? "";
+        const rowId = parsePositiveInt(params.rowId);
+        const rawType = url.searchParams.get("type");
+        const transactionType =
+          rawType === "self-transfer"
+            ? ("self-transfer" as const)
+            : rawType === "credit"
+              ? ("credit" as const)
+              : ("payment" as const);
+        const linkedTransactionId = parsePositiveInt(
+          url.searchParams.get("linkedTransactionId") ?? undefined,
+        );
+        if (!id || !stagingId || !rowId) {
+          yield* sendText(
+            res,
+            400,
+            "text/plain; charset=utf-8",
+            "Invalid self-transfer parameters",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .setStagedRowSelfTransfer(id, stagingId, rowId, {
+            transactionType,
+            linkedTransactionId,
+          })
+          .pipe(Effect.either);
+
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(renderFinanceAlert("none"));
+          sse.patchElements(renderStagedImportWorkspace(outcome.right));
+        });
+      }),
+  },
+  {
+    method: "POST",
     pattern: "/finance/accounts/:id/imports/stage/:stagingId/commit",
     handler: ({ req, res, params }) =>
       Effect.gen(function* () {
@@ -725,12 +2049,19 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
         );
         const allowBalanceMismatch = form.get("allowBalanceMismatch") === "true";
         const forceUpload = form.get("forceUpload") === "true";
+        const isCurrent =
+          form.get("isCurrentPresent") === "1"
+            ? form.get("isCurrent") === "true"
+            : form.has("isCurrent")
+              ? form.get("isCurrent") === "true"
+              : undefined;
 
         const service = yield* FinanceService;
         const outcome = yield* service
           .commitStagedImport(id, stagingId, {
             allowBalanceMismatch,
             forceUpload,
+            isCurrent,
           })
           .pipe(Effect.either);
 
@@ -763,6 +2094,24 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
           details.length > 0
             ? `Imported ${r.importedCount} transaction(s) (${details.join(", ")}).`
             : `Imported ${r.importedCount} transaction(s).`;
+
+        const autoLink = yield* service
+          .stageAutoLinkSelfTransfers()
+          .pipe(Effect.either);
+        if (autoLink._tag === "Right") {
+          if (autoLink.right.pairs.length > 0) {
+            const reviewNotice = `${summary} Review ${autoLink.right.pairs.length} candidate self-transfer pair(s) below.`;
+            yield* sendRedirect(
+              res,
+              `/finance/transactions/auto-link/stage/${encodeURIComponent(autoLink.right.stagingId)}?notice=${encodeURIComponent(reviewNotice)}`,
+              303,
+            );
+            return;
+          }
+          yield* service
+            .cancelStagedAutoLinks(autoLink.right.stagingId)
+            .pipe(Effect.either);
+        }
 
         yield* sendRedirect(
           res,
@@ -816,7 +2165,10 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
         const outcome = yield* service
           .updateAccount(id, {
             name: asString(signals.editAcctName),
-            institutionName: asString(signals.editAcctInstitution),
+            institutionId:
+              parsePositiveInt(asString(signals.editAcctInstitutionId)) ??
+              undefined,
+            institutionName: asString(signals.editAcctInstitution) || undefined,
             lastFour: asString(signals.editAcctLastFour),
             accountType: asString(signals.editAcctType),
           })
@@ -835,6 +2187,7 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             );
             return;
           }
+          sse.patchElements(renderEmptyFinanceModal());
           sse.patchElements(
             renderFinanceAlert("success", "Account details updated."),
           );
@@ -842,6 +2195,78 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             sse.patchElements(renderAccountHeaderCard(detail.account, now));
           }
         });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/accounts/:id/sync",
+    handler: ({ req, res, params }) =>
+      Effect.gen(function* () {
+        const id = parsePositiveInt(params.id);
+        if (!id) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Account not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const now = new Date();
+        const outcome = yield* service
+          .markAccountSynced(id, now)
+          .pipe(Effect.either);
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(
+            renderFinanceAlert("success", "Account marked current."),
+          );
+          sse.patchElements(renderAccountHeaderCard(outcome.right, now));
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/accounts/:id/reconcile-balance",
+    handler: ({ req, res, params }) =>
+      Effect.gen(function* () {
+        const id = parsePositiveInt(params.id);
+        if (!id) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Account not found",
+          );
+          return;
+        }
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const currentBalance = form.get("currentBalance") ?? "";
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .reconcileAccountBalance(id, currentBalance)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance/accounts/${id}?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/finance/accounts/${id}?notice=${encodeURIComponent(`Updated current balance to ${formatCurrencyCents(outcome.right.currentBalanceCents)} (opening balance before first transaction: ${formatCurrencyCents(outcome.right.openingBalanceCents)}).`)}`,
+          303,
+        );
       }),
   },
   {
@@ -887,9 +2312,15 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
         const direction =
           dirRaw === "credit"
             ? "credit"
-            : dirRaw === "debit"
+            : dirRaw === "debit" || dirRaw === "self-transfer"
               ? "debit"
               : "signed";
+        const transactionType =
+          dirRaw === "self-transfer"
+            ? ("self-transfer" as const)
+            : dirRaw === "credit"
+              ? ("credit" as const)
+              : ("payment" as const);
 
         const outcome = yield* service
           .createTransaction({
@@ -897,6 +2328,7 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             occurredAt: asString(signals.txnOccurredAt),
             amountDollars: asString(signals.txnAmount),
             direction,
+            transactionType,
             description: asString(signals.txnDescription),
             notes: asString(signals.txnNotes),
             expensePrimaryCategory: asString(signals.txnCategory),
@@ -923,10 +2355,58 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
           if (detail) {
             sse.patchElements(renderAccountHeaderCard(detail.account, now));
             sse.patchElements(
-              renderTransactionsTable(id, detail.transactions, detail.categories),
+              renderTransactionsTable(
+                id,
+                detail.transactions,
+                detail.categories,
+                detail.linkedTransactionIds,
+              ),
             );
           }
         });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/accounts/:id/transactions/:txnId/type",
+    handler: ({ req, res, params }) =>
+      Effect.gen(function* () {
+        const id = parsePositiveInt(params.id);
+        const txnId = parsePositiveInt(params.txnId);
+        if (!id || !txnId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Transaction not found",
+          );
+          return;
+        }
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const rawType = form.get("transactionType");
+        const transactionType =
+          rawType === "self-transfer"
+            ? ("self-transfer" as const)
+            : ("payment" as const);
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .updateBankTransactionType(id, txnId, transactionType)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance/accounts/${id}?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/finance/accounts/${id}?notice=${encodeURIComponent("Transaction type updated.")}`,
+          303,
+        );
       }),
   },
   {
@@ -1070,15 +2550,20 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
     method: "GET",
     pattern: "/finance/modal/credit-card",
     handler: ({ req, res }) =>
-      streamSse(req, res, (sse) => {
-        sse.patchElements(renderCreateCreditCardModal());
-        sse.patchSignals(
-          JSON.stringify({
-            ccName: "",
-            ccIssuer: "",
-            ccLastFour: "",
-          }),
-        );
+      Effect.gen(function* () {
+        const service = yield* FinanceService;
+        const institutions = yield* service.listInstitutions();
+        const firstId = institutions[0] ? String(institutions[0].id) : "";
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(renderCreateCreditCardModal(institutions));
+          sse.patchSignals(
+            JSON.stringify({
+              ccName: "",
+              ccInstitutionId: firstId,
+              ccLastFour: "",
+            }),
+          );
+        });
       }),
   },
   {
@@ -1137,7 +2622,9 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
         const outcome = yield* service
           .createCreditCard({
             name: asString(signals.ccName),
-            issuer: asString(signals.ccIssuer),
+            institutionId:
+              parsePositiveInt(asString(signals.ccInstitutionId)) ?? undefined,
+            issuer: asString(signals.ccIssuer) || undefined,
             lastFourDigits: asString(signals.ccLastFour),
           })
           .pipe(Effect.either);
@@ -1296,7 +2783,10 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
         const outcome = yield* service
           .updateCreditCard(id, {
             name: asString(signals.editCcName),
-            issuer: asString(signals.editCcIssuer),
+            institutionId:
+              parsePositiveInt(asString(signals.editCcInstitutionId)) ??
+              undefined,
+            issuer: asString(signals.editCcIssuer) || undefined,
             lastFourDigits: asString(signals.editCcLastFour),
           })
           .pipe(Effect.either);
@@ -1314,6 +2804,7 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             );
             return;
           }
+          sse.patchElements(renderEmptyFinanceModal());
           sse.patchElements(
             renderFinanceAlert("success", "Credit card details updated."),
           );
@@ -1321,6 +2812,78 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             sse.patchElements(renderCreditCardHeaderCard(detail.card, now));
           }
         });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/credit-cards/:id/sync",
+    handler: ({ req, res, params }) =>
+      Effect.gen(function* () {
+        const id = parsePositiveInt(params.id);
+        if (!id) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Credit card not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const now = new Date();
+        const outcome = yield* service
+          .markCreditCardSynced(id, now)
+          .pipe(Effect.either);
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(
+            renderFinanceAlert("success", "Credit card marked current."),
+          );
+          sse.patchElements(renderCreditCardHeaderCard(outcome.right, now));
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/credit-cards/:id/reconcile-balance",
+    handler: ({ req, res, params }) =>
+      Effect.gen(function* () {
+        const id = parsePositiveInt(params.id);
+        if (!id) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Credit card not found",
+          );
+          return;
+        }
+        const form = yield* readFormUrlEncoded(req).pipe(
+          Effect.catchAll(() => Effect.succeed(new URLSearchParams())),
+        );
+        const currentBalance = form.get("currentBalance") ?? "";
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .reconcileCreditCardBalance(id, currentBalance)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(
+            res,
+            `/finance/credit-cards/${id}?error=${encodeURIComponent(formatErrorMessage(outcome.left))}`,
+            303,
+          );
+          return;
+        }
+        yield* sendRedirect(
+          res,
+          `/finance/credit-cards/${id}?notice=${encodeURIComponent(`Updated current balance to ${formatCurrencyCents(outcome.right.currentBalanceCents)} (opening balance before first transaction: ${formatCurrencyCents(outcome.right.openingBalanceCents)}).`)}`,
+          303,
+        );
       }),
   },
   {
@@ -1538,6 +3101,7 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
             csvText: parsedForm.right.csvText,
             filename: parsedForm.right.filename,
             expectedBalanceDollars: parsedForm.right.expectedBalanceDollars,
+            isCurrent: parsedForm.right.isCurrent,
           })
           .pipe(Effect.either);
 
@@ -1699,6 +3263,51 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
   },
   {
     method: "POST",
+    pattern:
+      "/finance/credit-cards/:id/imports/stage/:stagingId/rows/:rowId/self-transfer",
+    handler: ({ req, res, url, params }) =>
+      Effect.gen(function* () {
+        const id = parsePositiveInt(params.id);
+        const stagingId = params.stagingId ?? "";
+        const rowId = parsePositiveInt(params.rowId);
+        const linkedTransactionId = parsePositiveInt(
+          url.searchParams.get("linkedTransactionId") ?? undefined,
+        );
+        if (!id || !stagingId || !rowId) {
+          yield* sendText(
+            res,
+            400,
+            "text/plain; charset=utf-8",
+            "Invalid self-transfer parameters",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .setStagedCreditCardRowSelfTransfer(
+            id,
+            stagingId,
+            rowId,
+            linkedTransactionId,
+          )
+          .pipe(Effect.either);
+
+        yield* streamSse(req, res, (sse) => {
+          if (outcome._tag === "Left") {
+            sse.patchElements(
+              renderFinanceAlert("danger", formatErrorMessage(outcome.left)),
+            );
+            return;
+          }
+          sse.patchElements(renderFinanceAlert("none"));
+          sse.patchElements(
+            renderStagedCreditCardImportWorkspace(outcome.right),
+          );
+        });
+      }),
+  },
+  {
+    method: "POST",
     pattern: "/finance/credit-cards/:id/imports/stage/:stagingId/commit",
     handler: ({ req, res, params }) =>
       Effect.gen(function* () {
@@ -1719,12 +3328,19 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
         const allowBalanceMismatch =
           form.get("allowBalanceMismatch") === "true";
         const forceUpload = form.get("forceUpload") === "true";
+        const isCurrent =
+          form.get("isCurrentPresent") === "1"
+            ? form.get("isCurrent") === "true"
+            : form.has("isCurrent")
+              ? form.get("isCurrent") === "true"
+              : undefined;
 
         const service = yield* FinanceService;
         const outcome = yield* service
           .commitStagedCreditCardImport(id, stagingId, {
             allowBalanceMismatch,
             forceUpload,
+            isCurrent,
           })
           .pipe(Effect.either);
 
@@ -1742,6 +3358,24 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
           r.skippedDuplicateCount > 0
             ? `Imported ${r.importedCount} credit card transaction(s) (${r.skippedDuplicateCount} duplicate(s) dropped).`
             : `Imported ${r.importedCount} credit card transaction(s).`;
+
+        const autoLink = yield* service
+          .stageAutoLinkSelfTransfers()
+          .pipe(Effect.either);
+        if (autoLink._tag === "Right") {
+          if (autoLink.right.pairs.length > 0) {
+            const reviewNotice = `${summary} Review ${autoLink.right.pairs.length} candidate self-transfer pair(s) below.`;
+            yield* sendRedirect(
+              res,
+              `/finance/transactions/auto-link/stage/${encodeURIComponent(autoLink.right.stagingId)}?notice=${encodeURIComponent(reviewNotice)}`,
+              303,
+            );
+            return;
+          }
+          yield* service
+            .cancelStagedAutoLinks(autoLink.right.stagingId)
+            .pipe(Effect.either);
+        }
 
         yield* sendRedirect(
           res,
@@ -1829,6 +3463,275 @@ export const financeRoutes: ReadonlyArray<Route<FinanceService>> = [
               renderCreditCardRecentImportsCard(id, detail.imports),
             );
           }
+        });
+      }),
+  },
+
+  // --- Transaction Repair ---
+  {
+    method: "GET",
+    pattern: "/finance/repair",
+    handler: ({ res, url, user }) =>
+      Effect.gen(function* () {
+        if (!user) {
+          yield* sendRedirect(res, "/login", 303);
+          return;
+        }
+        const service = yield* FinanceService;
+        const cards = yield* service.getTransactionRepairOverview();
+        const notice = url.searchParams.get("notice") ?? undefined;
+        yield* sendHtml(
+          res,
+          200,
+          renderTransactionRepairOverviewPage({ user, cards, notice }),
+        );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/repair/:accountType/:accountId",
+    handler: ({ res, url, params, user }) =>
+      Effect.gen(function* () {
+        if (!user) {
+          yield* sendRedirect(res, "/login", 303);
+          return;
+        }
+        const accountType =
+          params.accountType === "bank" || params.accountType === "credit_card"
+            ? params.accountType
+            : null;
+        const accountId = parsePositiveInt(params.accountId);
+        if (!accountType || !accountId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Account not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const outcome = yield* service
+          .diagnoseAccountBalance(accountType, accountId)
+          .pipe(Effect.either);
+        if (outcome._tag === "Left") {
+          yield* sendRedirect(res, "/finance/repair", 303);
+          return;
+        }
+        const notice = url.searchParams.get("notice") ?? undefined;
+        yield* sendHtml(
+          res,
+          200,
+          renderDiagnoseAccountPage({
+            user,
+            diagnosis: outcome.right,
+            notice,
+          }),
+        );
+      }),
+  },
+  {
+    method: "GET",
+    pattern: "/finance/repair/:accountType/:accountId/modal/insert",
+    handler: ({ req, res, url, params }) =>
+      Effect.gen(function* () {
+        const accountType =
+          params.accountType === "bank" || params.accountType === "credit_card"
+            ? params.accountType
+            : null;
+        const accountId = parsePositiveInt(params.accountId);
+        if (!accountType || !accountId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Account not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const [accounts, creditCards, categories] = yield* Effect.all([
+          service.listAccounts(),
+          service.listCreditCards(),
+          service.listExpenseCategories(),
+        ]);
+        const afterTxnId = parsePositiveInt(
+          url.searchParams.get("afterTxnId") ?? undefined,
+        );
+        const beforeTxnId = parsePositiveInt(
+          url.searchParams.get("beforeTxnId") ?? undefined,
+        );
+        const gapRaw = Number.parseInt(
+          url.searchParams.get("gapCents") ?? "0",
+          10,
+        );
+        const defaultAmountDollars = Number.isFinite(gapRaw) && gapRaw !== 0
+          ? (gapRaw / 100).toFixed(2)
+          : "";
+        const defaultDate =
+          url.searchParams.get("defaultDate")?.slice(0, 10) ||
+          new Date().toISOString().slice(0, 10);
+
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(
+            renderInsertCorrectiveModal({
+              accountType,
+              accountId,
+              accounts,
+              creditCards,
+              categories,
+              afterTransactionId: afterTxnId,
+              beforeTransactionId: beforeTxnId,
+              defaultDate,
+              defaultAmountDollars,
+            }),
+          );
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/repair/:accountType/:accountId/insert",
+    handler: ({ req, res, params }) =>
+      Effect.gen(function* () {
+        const accountType =
+          params.accountType === "bank" || params.accountType === "credit_card"
+            ? params.accountType
+            : null;
+        const accountId = parsePositiveInt(params.accountId);
+        if (!accountType || !accountId) {
+          yield* sendText(
+            res,
+            404,
+            "text/plain; charset=utf-8",
+            "Account not found",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        const signals = yield* readSignals(req);
+        const kindRaw = asString(signals.repairKind);
+        const kind: "adjustment" | "bank" | "credit_card" =
+          kindRaw === "bank" || kindRaw === "credit_card"
+            ? kindRaw
+            : "adjustment";
+
+        const targetAccountId =
+          kind === "bank"
+            ? (parsePositiveInt(asString(signals.repairBankAccountId)) ??
+              accountId)
+            : kind === "credit_card"
+              ? (parsePositiveInt(asString(signals.repairCreditCardId)) ??
+                accountId)
+              : accountId;
+
+        const afterTxnId = parsePositiveInt(asString(signals.repairAfterTxnId));
+        const beforeTxnId = parsePositiveInt(
+          asString(signals.repairBeforeTxnId),
+        );
+        const repairDate = asString(signals.repairDate);
+        const repairAmount = asString(signals.repairAmount);
+        const repairDescription = asString(signals.repairDescription);
+        const repairCategory = asString(signals.repairCategory);
+
+        const outcome = yield* service
+          .insertCorrectiveTransaction({
+            kind,
+            accountType,
+            accountId: targetAccountId,
+            date: repairDate,
+            amountDollars: repairAmount,
+            description: repairDescription,
+            expensePrimaryCategory: repairCategory || null,
+            afterTransactionId: afterTxnId,
+            beforeTransactionId: beforeTxnId,
+          })
+          .pipe(Effect.either);
+
+        if (outcome._tag === "Left") {
+          const [accounts, creditCards, categories] = yield* Effect.all([
+            service.listAccounts(),
+            service.listCreditCards(),
+            service.listExpenseCategories(),
+          ]);
+          yield* streamSse(req, res, (sse) => {
+            sse.patchElements(
+              renderInsertCorrectiveModal({
+                accountType,
+                accountId,
+                accounts,
+                creditCards,
+                categories,
+                afterTransactionId: afterTxnId,
+                beforeTransactionId: beforeTxnId,
+                defaultDate: repairDate,
+                defaultAmountDollars: repairAmount,
+                defaultDescription: repairDescription,
+                error: formatErrorMessage(outcome.left),
+              }),
+            );
+          });
+          return;
+        }
+
+        const refreshed = yield* service.diagnoseAccountBalance(
+          accountType,
+          accountId,
+        );
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(renderEmptyFinanceModal());
+          sse.patchElements(
+            renderDiagnoseWorkspace({
+              diagnosis: refreshed,
+              notice: "Corrective transaction inserted.",
+            }),
+          );
+        });
+      }),
+  },
+  {
+    method: "POST",
+    pattern: "/finance/repair/:accountType/:accountId/swap-order",
+    handler: ({ req, res, url, params }) =>
+      Effect.gen(function* () {
+        const accountType =
+          params.accountType === "bank" || params.accountType === "credit_card"
+            ? params.accountType
+            : null;
+        const accountId = parsePositiveInt(params.accountId);
+        const firstTxnId = parsePositiveInt(
+          url.searchParams.get("firstTxnId") ?? undefined,
+        );
+        const secondTxnId = parsePositiveInt(
+          url.searchParams.get("secondTxnId") ?? undefined,
+        );
+        if (!accountType || !accountId || !firstTxnId || !secondTxnId) {
+          yield* sendText(
+            res,
+            400,
+            "text/plain; charset=utf-8",
+            "Invalid swap parameters",
+          );
+          return;
+        }
+        const service = yield* FinanceService;
+        yield* service.swapTransactionSortOrder({
+          accountType,
+          accountId,
+          firstTransactionId: firstTxnId,
+          secondTransactionId: secondTxnId,
+        });
+        const refreshed = yield* service.diagnoseAccountBalance(
+          accountType,
+          accountId,
+        );
+        yield* streamSse(req, res, (sse) => {
+          sse.patchElements(
+            renderDiagnoseWorkspace({
+              diagnosis: refreshed,
+              notice: "Swapped same-date transaction order.",
+            }),
+          );
         });
       }),
   },
